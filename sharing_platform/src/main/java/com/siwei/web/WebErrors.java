@@ -21,6 +21,16 @@ public class WebErrors {
         return request.getAttribute("traceId");
     }
 
+    @ModelAttribute("ui")
+    public ConsoleFormat ui() {
+        return ConsoleFormat.INSTANCE;
+    }
+
+    @ModelAttribute("currentPath")
+    public String currentPath(HttpServletRequest request) {
+        return org.springframework.web.util.UrlPathHelper.defaultInstance.getPathWithinApplication(request);
+    }
+
     @ExceptionHandler({BindException.class, MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class})
     public ModelAndView invalidParameters(HttpServletRequest request) {
         return error(HttpStatus.BAD_REQUEST, "请求参数无效，请检查后重试。", request);
@@ -41,6 +51,8 @@ public class WebErrors {
         view.addObject("status", status.value());
         view.addObject("safeMessage", message);
         view.addObject("traceId", request.getAttribute("traceId"));
+        view.addObject("ui", ConsoleFormat.INSTANCE);
+        view.addObject("currentPath", currentPath(request));
         return view;
     }
 }

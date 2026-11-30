@@ -1,5 +1,6 @@
 package com.siwei.config;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.siwei.endpoint.ProbeStore;
 import com.siwei.transfer.PullStore;
 import java.sql.Connection;
@@ -21,6 +22,7 @@ public class StartupRecovery {
     private final TransactionTemplate transaction;
     private final boolean lockRequired;
     private final boolean dispatch;
+    private final Iterable<JsonNode> passwordUpgrades;
     private Connection lock;
     private boolean acquired;
 
@@ -30,6 +32,7 @@ public class StartupRecovery {
         lockRequired = !environment.acceptsProfiles(Profiles.of("test"))
                 || environment.getProperty("platform.recovery.test-instance-lock", Boolean.class, false);
         dispatch = environment.getProperty("platform.recovery.dispatch-enabled", Boolean.class, true);
+        passwordUpgrades = EmbeddedLocalConfig.passwordUpgrades(environment);
     }
 
     @PostConstruct
@@ -43,7 +46,12 @@ public class StartupRecovery {
                     if (!acquired) throw new IllegalStateException("Another sharing platform instance owns this database schema");
                 }
             }
-            if (dispatch) transaction.executeWithoutResult(status -> {
+            if (dispatch || passwordUpgrades.iterator().hasNext()) transaction.executeWithoutResult(status -> {
+                for (var row : passwordUpgrades) {
+                    db.update("UPDATE endpoint_revision SET password_secret=? WHERE id=? AND secret=? AND auth='PASSWORD' AND password_secret IS NULL",
+                            row.required("converted").textValue(), row.required("id").textValue(), row.required("original").textValue());
+                }
+                if (!dispatch) return;
                 db.update("UPDATE transfer_task SET claimed_at=now()-interval '6 minutes' WHERE status='RUNNING' AND claim_id IS NOT NULL");
                 db.update("UPDATE pull_transfer SET claimed_at=now()-interval '6 minutes' WHERE claim_id IS NOT NULL");
                 db.update("UPDATE transfer_notification SET claimed_at=now()-interval '2 minutes' WHERE status='SENDING' AND claim_id IS NOT NULL");

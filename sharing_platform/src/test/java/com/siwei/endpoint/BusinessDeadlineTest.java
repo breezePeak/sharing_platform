@@ -21,9 +21,8 @@ class BusinessDeadlineTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void stalledUploadClosesSocketsAndReleasesTheExecutionThread(boolean shutdown) throws Exception {
-        EndpointSettings settings = new EndpointSettings(); settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-        CredentialCipher cipher = new CredentialCipher(settings);
-        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher, settings);
+        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.STALLED_STOR)) {
             Future<?> upload = worker.submit(() -> {
@@ -47,9 +46,8 @@ class BusinessDeadlineTest {
     }
 
     @Test void continuouslyProgressingUploadIsNotSubjectToATotalDeadline() throws Exception {
-        EndpointSettings settings = new EndpointSettings(); settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-        CredentialCipher cipher = new CredentialCipher(settings);
-        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher, settings);
+        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.STOR);
              RemoteFileClient client = factory.connect(revision(cipher, server.port()))) {
             long start = System.nanoTime();
@@ -68,9 +66,8 @@ class BusinessDeadlineTest {
     }
 
     @Test void continuousReadbackOutlivesTheInactivityLimit() throws Exception {
-        EndpointSettings settings = new EndpointSettings(); settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-        CredentialCipher cipher = new CredentialCipher(settings);
-        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher, settings);
+        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.RETR);
              RemoteFileClient client = factory.connect(revision(cipher, server.port()))) {

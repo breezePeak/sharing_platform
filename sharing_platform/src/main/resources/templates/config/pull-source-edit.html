@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>拉取来源 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
+  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
+</head>
+<body>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <a th:href="@{/config/routes#pull-config}">路由配置</a>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current" th:text="${sourceKey == null ? '新增拉取来源' : '编辑拉取来源'}"></span>
+        </nav>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1 th:text="${sourceKey == null ? '新增拉取来源' : '编辑拉取来源'}"></h1>
+          <p class="page-subtitle" th:if="${sourceKey != null}">保存后更新关联监听的规则版本，已创建的任务仍按原规则执行。</p>
+        </div>
+      </div>
+
+      <div class="alert alert-danger form-container" role="alert" th:if="${validationMessage}" th:text="${validationMessage}"></div>
+      <div class="alert alert-warning form-container" th:if="${#lists.isEmpty(endpoints)}">
+        <span>请先在 <a th:href="@{/config/routes#pull-config}">拉取配置</a> 设置远端读取根和本地落地目录。</span>
+      </div>
+      <div class="alert alert-warning form-container" th:if="${#maps.isEmpty(recipients)}">
+        <span>暂无已配置中心回调的接收方，请在 <a th:href="@{/config/routes#callbacks}">回调地址</a> 查看共用的预检和完成回调。</span>
+      </div>
+
+      <form method="post" class="card form-container" data-pull-source-form th:object="${source}"
+            th:action="${sourceKey == null} ? @{/config/routes/pull-sources} : @{/config/routes/pull-sources/{id}(id=${sourceKey})}">
+        <input type="hidden" name="_csrf" th:value="${csrfToken}">
+        <input type="hidden" name="listener" th:value="${fromListener}">
+        <input th:if="${sourceKey != null}" type="hidden" name="editVersion" th:value="${editVersion}">
+
+        <div class="form-block">
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="sourceId">来源标识</label>
+              <input id="sourceId" name="sourceId" class="mono" th:value="${sourceId}" th:readonly="${sourceKey != null}"
+                     maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,99}" placeholder="例如：windy-incoming" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="endpointId">读取连接</label>
+              <input th:if="${sourceKey != null}" type="hidden" name="endpointId" th:value="*{endpointId}">
+              <select th:field="*{endpointId}" th:disabled="${sourceKey != null}" required>
+                <option value="">请选择读取连接</option>
+                <option th:each="ep : ${endpoints}" th:value="${ep.id}"
+                        th:text="|${ep.name} · ${ep.protocol} · 落地 ${ep.local_target_ref}|"></option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="sourcePath">来源目录（相对连接读取根）</label>
+              <input th:field="*{sourcePath}" class="mono" maxlength="1000" placeholder="例如：incoming" required>
+              <span class="field-help">填 <code>/</code> 使用连接的整个读取根。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="scanDepth">扫描深度</label>
+              <select th:field="*{scanDepth}">
+                <option value="-1">包含子目录（单文件）</option>
+                <option value="0">仅处理指定路径</option>
+                <option th:each="depth : ${#numbers.sequence(1, 8)}" th:value="${depth}"
+                        th:text="${depth == 1 ? '仅直接子项（第 1 层）' : '仅第 ' + depth + ' 层'}"></option>
+              </select>
+              <span class="field-help">要监听整个读取根及其子目录，目录填 <code>/</code> 并选择包含子目录。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="recipientId">交付接收方</label>
+              <select th:field="*{recipientId}" required>
+                <option value="">请选择有权接收该连接交付的接收方</option>
+                <option th:each="caller : ${recipients}" th:value="${caller.key}" th:text="${caller.key}"
+                        th:attr="data-endpoints=${ui.join(caller.value)}"></option>
+              </select>
+              <span class="field-help">仅显示已获所选连接授权并配置中心预检和完成回调的接收方。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="taskType">中心任务类型</label>
+              <input th:field="*{taskType}" class="mono" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,99}" placeholder="PULL">
+              <span class="field-help">用于中心回调中的 type，留空使用 PULL。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="accessBase">交付访问地址</label>
+              <input th:field="*{accessBase}" class="mono" maxlength="1000" placeholder="例如：https://files.example.com/delivery" required>
+              <span class="field-help">接收方访问落地目录的 HTTP、HTTPS 或 SMB 地址。</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="unitType">数据单元</label>
+              <select th:field="*{unitType}">
+                <option value="FILE">单文件</option>
+                <option value="PACKAGE_DIR">目录包</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="filePattern">文件名规则</label>
+              <input th:field="*{filePattern}" class="mono" maxlength="255" placeholder="例如：*.bin" required>
+            </div>
+          </div>
+        </div>
+
+        <details class="form-block" th:open="${validationMessage != null}">
+          <summary>校验、稳定观察和 API 授权</summary>
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="validation">校验等级</label>
+              <select th:field="*{validation}">
+                <option value="BASIC">基础校验</option>
+                <option value="HASH">哈希校验</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="manifestName">清单文件名（哈希校验必填）</label>
+              <input th:field="*{manifestName}" class="mono" maxlength="100" placeholder="例如：_manifest.json">
+            </div>
+            <div class="field">
+              <label class="field-label" for="readyName">就绪标记文件名</label>
+              <input th:field="*{readyName}" class="mono" maxlength="100" placeholder="例如：_READY">
+            </div>
+            <div class="field">
+              <label class="field-label" for="stableObservations">稳定观察次数</label>
+              <input th:field="*{stableObservations}" type="number" min="1" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="observationSeconds">观察间隔（秒）</label>
+              <input th:field="*{observationSeconds}" type="number" min="1" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="minimumObservationSeconds">最小观察时长（秒）</label>
+              <input th:field="*{minimumObservationSeconds}" type="number" min="0" placeholder="默认 120">
+            </div>
+            <div class="field">
+              <label class="field-label" for="callerIds">授权单次 API 拉取的调用方</label>
+              <select th:field="*{callerIds}" multiple>
+                <option th:each="caller : ${callers}" th:value="${caller.key}" th:text="${caller.key}"
+                        th:attr="data-endpoints=${ui.join(caller.value)}"></option>
+              </select>
+              <span class="field-help">可留空，定时和手动监听仍可执行。</span>
+            </div>
+          </div>
+        </details>
+
+        <div class="form-actions-bar">
+          <a class="btn btn-secondary" th:href="${fromListener} ? @{/config/listeners/new} : @{/config/routes#pull-config}">取消</a>
+          <button type="submit" class="btn btn-primary" th:disabled="${#lists.isEmpty(endpoints) || #maps.isEmpty(recipients)}">保存来源</button>
+        </div>
+      </form>
+    </main>
+  </div>
+</div>
+</body>
+</html>

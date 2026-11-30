@@ -1,5 +1,6 @@
 package com.siwei;
 
+import com.siwei.config.EmbeddedLocalConfig;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
@@ -10,6 +11,8 @@ public class App {
     java.time.Clock clock() { return java.time.Clock.systemUTC(); }
 
     public static void main(String[] args) {
-        SpringApplication.run(App.class, args);
+        var application = new SpringApplication(App.class);
+        EmbeddedLocalConfig.configure(application);
+        application.run(args);
     }
 }

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>拉取配置 · 应急数据共享平台</title>
+  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
+</head>
+<body>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+  <div class="app-main">
+    <header class="topbar"><div class="topbar-left">
+      <button th:replace="~{fragments :: menuButton}"></button>
+      <nav class="breadcrumb" aria-label="面包屑">
+        <a th:href="@{/config/routes#pull-config}">路由配置</a>
+        <span class="breadcrumb-sep">/</span><span class="breadcrumb-current">配置目录</span>
+      </nav>
+    </div></header>
+    <main class="page-body">
+      <div class="page-intro"><div>
+        <h1>配置拉取目录</h1>
+        <p class="page-subtitle" th:text="${endpointName}"></p>
+      </div></div>
+      <div class="alert alert-danger form-container" role="alert" th:if="${validationMessage}" th:text="${validationMessage}"></div>
+      <form method="post" class="card form-container" th:action="@{/config/pull/directories/{id}(id=${endpointId})}">
+        <input type="hidden" name="_csrf" th:value="${csrfToken}">
+        <input type="hidden" name="revision" th:value="${revision}">
+        <div class="form-block">
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="remote-root">远端读取根目录</label>
+              <input id="remote-root" name="remoteRoot" class="mono" maxlength="1000" th:value="${remoteRoot}" placeholder="例如：/data" required>
+            </div>
+            <div class="field">
+              <label class="field-label" for="local-root">本地落地目录</label>
+              <select id="local-root" name="localRoot" required>
+                <option value="">请选择落地目录</option>
+                <option th:each="root : ${localRoots}" th:value="${root.key}" th:text="|${root.key} · ${root.value}|"
+                        th:selected="${root.key == localRoot}"></option>
+              </select>
+            </div>
+            <div class="field field-full">
+              <label class="field-label" for="probe-path">读取探测文件（可选）</label>
+              <input id="probe-path" name="probePath" class="mono" maxlength="500" th:value="${probePath}" placeholder="例如：healthcheck/sample.bin">
+              <span class="field-help">相对于远端读取根。</span>
+            </div>
+          </div>
+          <p class="field-help">修改读取根或落地目录后，请复核并保存已关联的拉取来源和监听规则。</p>
+        </div>
+        <div class="form-actions-bar">
+          <a class="btn btn-secondary" th:href="@{/config/routes#pull-config}">取消</a>
+          <button class="btn btn-primary" type="submit">保存目录</button>
+        </div>
+      </form>
+    </main>
+  </div>
+</div>
+</body>
+</html>

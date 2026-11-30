@@ -21,8 +21,9 @@ abstract class ScopedRemoteClient implements RemoteFileClient {
     protected abstract void checkAncestors(String path) throws IOException;
 
     protected void temporary(String path) throws IOException {
-        String base = config.probeDirectory == null ? null : ControlledPaths.resolve(config.writeRoot, config.probeDirectory);
-        String suffix = base != null && path.startsWith(base + "/") ? path.substring(base.length() + 1) : "";
+        String base = config.pushProbeRoot();
+        String probePrefix = base == null || base.equals("/") ? base : base + "/";
+        String suffix = probePrefix != null && path.startsWith(probePrefix) ? path.substring(probePrefix.length()) : "";
         if (!suffix.matches("\\.sharing-probe-[a-f0-9]{32}(/(payload|renamed))?")
                 && !(path.matches(".*/([a-f0-9-]{36})/\\.sharing-(file-[a-f0-9]{64}|(?:manifest|ready)-\\1)")
                     && path.startsWith(config.writeRoot.equals("/") ? "/" : config.writeRoot + "/")))

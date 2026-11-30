@@ -2,7 +2,9 @@ package com.siwei.web;
 
 import com.siwei.transfer.*;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.http.*;
@@ -12,39 +14,47 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @RequestMapping("/api")
 public class TransferController {
+    static final String CALLER_HEADER = "X-Caller-Id";
     private final TaskService service;
-    private final TransferSettings settings;
-    public TransferController(TaskService service, TransferSettings settings) { this.service = service; this.settings = settings; }
+    public TransferController(TaskService service) { this.service = service; }
+
+    @GetMapping("/transfers/push-endpoints")
+    public ResponseEntity<Map<String, List<Map<String, String>>>> pushEndpoints(
+            @RequestHeader(value = CALLER_HEADER, required = false) String callerId,
+            @RequestParam(required = false) String sourceCode) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(Map.of("endpoints", service.pushEndpoints(service.resolveCaller(callerId), sourceCode)));
+    }
 
     @PostMapping(value = "/transfers/tasks", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<TaskService.Accepted> create(@RequestHeader(value = "Authorization", required = false) String authorization,
+    public ResponseEntity<TaskService.Accepted> create(@RequestHeader(value = CALLER_HEADER, required = false) String callerId,
                                                          HttpServletRequest request) {
-        String caller = service.authenticate(authorization);
+        String caller = service.resolveCaller(callerId);
         String body = body(request);
         TaskService.Accepted result = service.accept(caller, service.parseJson(body), body, "JSON");
         return ResponseEntity.status(result.reused ? HttpStatus.OK : HttpStatus.ACCEPTED).body(result);
     }
 
-    @PostMapping(value = "/legacy/task-notices", consumes = {MediaType.APPLICATION_XML_VALUE, MediaType.TEXT_XML_VALUE})
-    public ResponseEntity<TaskService.Accepted> legacy(@RequestHeader(value = "Authorization", required = false) String authorization,
-                                                         HttpServletRequest request) {
-        String caller = service.authenticate(authorization);
-        if (!settings.isProvisionalXmlEnabled()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "XML_CONTRACT_PENDING");
+    @PostMapping(value = {"/transfers/tasks", "/legacy/task-notices"}, consumes = {MediaType.APPLICATION_XML_VALUE, MediaType.TEXT_XML_VALUE})
+    public ResponseEntity<Void> taskNotice(@RequestHeader(value = CALLER_HEADER, required = false) String callerId,
+                                           HttpServletRequest request) {
+        String caller = service.resolveCaller(callerId);
         String body = body(request);
         TaskService.Accepted result = service.accept(caller, service.parseXml(body), body, "XML");
-        return ResponseEntity.status(result.reused ? HttpStatus.OK : HttpStatus.ACCEPTED).body(result);
+        URI location = URI.create(request.getContextPath() + "/api/transfers/tasks/" + result.taskRecordId);
+        return ResponseEntity.status(result.reused ? HttpStatus.OK : HttpStatus.ACCEPTED).location(location).build();
     }
 
     @GetMapping("/transfers/tasks/{id}")
-    public Task get(@RequestHeader(value = "Authorization", required = false) String authorization, @PathVariable String id) {
-        return service.get(service.authenticate(authorization), id);
+    public Task get(@RequestHeader(value = CALLER_HEADER, required = false) String callerId, @PathVariable String id) {
+        return service.get(service.resolveCaller(callerId), id);
     }
 
     @GetMapping("/transfers/tasks/{id}/files")
-    public Map<String, Object> files(@RequestHeader(value = "Authorization", required = false) String authorization,
+    public Map<String, Object> files(@RequestHeader(value = CALLER_HEADER, required = false) String callerId,
                                       @PathVariable String id, @RequestParam(defaultValue = "0") int page,
                                       @RequestParam(defaultValue = "50") int size) {
-        return service.files(service.authenticate(authorization), id, page, size);
+        return service.files(service.resolveCaller(callerId), id, page, size);
     }
 
     static String body(HttpServletRequest request) {

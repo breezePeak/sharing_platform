@@ -1,6 +1,6 @@
 # 数据共享平台
 
-工程位于 `sharing_platform/`。使用 **JDK 11 / Spring Boot 2.7.18、Spring Data JPA、直接连接 PostgreSQL、页面无需登录**，不引入 Spring Security。PR2 新增 FTP/SFTP 连接配置、版本化加密凭据和异步真实能力检测；PR3 新增任务接入骨架与通知队列；PR4 接入真实 PUSH；PR5 接入单次 PULL、版本去重和业务验收。周期监听尚未开放。
+工程位于 `sharing_platform/`。使用 **JDK 11 / Spring Boot 2.7.18、Spring Data JPA、直接连接 PostgreSQL、页面无需登录**，不引入 Spring Security。PR2 新增 FTP/SFTP 连接配置、版本化加密凭据和异步真实能力检测；PR3 新增任务接入骨架与通知队列；PR4 接入真实 PUSH；PR5 接入单次 PULL、版本去重和业务验收。PR6 接入周期监听和手动扫描。
 
 ## 环境与数据库准备
 
@@ -35,7 +35,7 @@ $env:TEST_DB_PASSWORD = Read-Host '独立测试库密码' -MaskInput
 java -jar target/sharing_platform-1.0-SNAPSHOT.jar --spring.profiles.active=local
 ```
 
-本机开发可在仓库根目录执行 `. ./.env.local.ps1` 载入用户提供的数据库参数；该文件被 Git 忽略，不用于生产部署。
+本机专用 `sharing-platform-local.jar` 可直接用 `java -jar` 启动。它内置用当前 Windows 用户保护的数据库及推送配置，因此须在打包机器上用同一用户运行。PostgreSQL 和 FileZilla 继续作为本机服务运行。从源码开发或部署普通构建产物时，按上面的外置配置方式启动。本机的 `.env.local.ps1` 与 `config/application.yml` 被 Git 忽略。
 
 Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只执行单元/页面测试，完整验收必须使用 `verify`，其后运行真实数据库集成测试。数据库不可达、迁移冲突或缺少配置时启动失败，不回退到其他数据库。
 
@@ -45,19 +45,21 @@ Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只�
 | `test` | 必须使用 `TEST_DB_*`；不能借用开发配置 |
 | `prod` | 外置 `DB_*`，启用 Secure 会话 Cookie；通过 HTTPS 访问 |
 
-默认端口 8080，可用 `SERVER_PORT` 调整。访问 [当前服务](http://127.0.0.1:8080/services)、[连接配置](http://127.0.0.1:8080/config/endpoints) 或 `/tasks` 时使用控制台凭据。生产和本地运行须通过受限环境变量设置 `CONSOLE_USERNAME` 和 `CONSOLE_PASSWORD`，并用可信网络上的 HTTPS 代理保护 Basic 登录。控制台 POST 同时校验会话 CSRF。`/api` 继续按调用方 Bearer 鉴权。健康接口只公开 UP/DOWN。隔离测试 profile 默认允许回环测试访问。
+默认端口 8080，可用 `SERVER_PORT` 调整。[当前服务](http://127.0.0.1:8080/services)、[连接配置](http://127.0.0.1:8080/config/endpoints) 和 `/tasks` 可直接访问。生产通过受限网络和 HTTPS 代理控制页面及 API 的可达范围。控制台 POST 校验会话 CSRF，管理操作的审计操作者记为 `anonymous`。健康接口只公开 UP/DOWN。
 
 前台运行按 `Ctrl+C` 停止。PR-01 不创建文件传输数据目录；持久数据存于 PostgreSQL 自身数据目录（由 DBA 管理），不写进项目。
 
 ## PR2 连接配置与探测
 
-首次保存密码 / 私钥口令前，设置 `ENDPOINT_MASTER_KEY`：由安全随机数生成的 **32 字节 Base64** 密钥。无默认密钥，不自动生成并丢弃；缺失或错误时不能保存 / 解密秘密。密钥保存在受限的外置配置或环境中，与数据库分开备份。不要在命令行、仓库或聊天中填写真实密钥。更换密钥需先安排已有凭据的迁移，直接更换会使旧版本无法解密。
+FTP、FTPS 和 SFTP 都使用账号密码登录。连接密码加密存储，并与数据库密码绑定。更换数据库密码后，需要重新保存连接密码。普通版本升级后，未转换的旧连接需重新填写登录密码。
 
-连接可以新增、编辑、启停；秘密字段留空保留原值，不回显。独立清除操作要求输入 `CLEAR`，创建无当前凭据的新版本，不删除历史版本或外置私钥文件。每次变更保留配置 / 凭据快照，历史任务以后应引用 `endpoint_revision.id`，不能执行时重读当前配置。过期检测结果明确标记。配置操作另记连接、版本、动作和时间，没有硬删除入口。
+连接可以新增、编辑、启停。已保存的登录密码留空保留，页面不回显。独立清除操作要求输入 `CLEAR`，创建无当前凭据的新版本。每次变更保留配置和凭据快照，历史任务继续引用已锁定的 `endpoint_revision.id`。过期检测结果明确标记。配置操作另记连接、版本、动作和时间，没有硬删除入口。
 
-FTP 默认二进制、被动模式，可选择主动模式。必须确认管理员已隔离账号根目录；FTP 无法可靠证明所有链接属性，页面显示 `LIMITED_FTP_ISOLATED_ACCOUNT`。不支持可靠属性查询的服务器会报告路径类型无法验证，不能伪造通过。SFTP 必填从可信渠道取得的 `SHA256:…` 主机公钥指纹，拒绝未知 / 错误指纹，不继承本机 SSH 配置、代理或默认私钥。
+FTP 和 FTPS 默认使用二进制、被动模式，也可选择主动模式。须确认管理员已隔离账号根目录。路径保证级别显示为 `LIMITED_FTP_ISOLATED_ACCOUNT`，无法可靠查询属性时报告路径类型无法验证。SFTP 必填从可信渠道取得的 `SHA256:…` 主机指纹，拒绝未知或错误指纹。
 
-SFTP 私钥仅填写文件名。管理员通过 `ENDPOINT_KEY_DIRECTORY` 指定受限绝对目录，使用操作系统权限限制应用读取；禁止链接和任意系统文件路径。保存时固定私钥文件摘要，连接前发现文件被替换则拒绝，须保存新配置版本。已验证 JDK 11 的 RSA PKCS#8 PEM 私钥；其他格式或算法需按真实服务器验证，不自动增加加密提供者。需要本地源 / 目标目录时，在受限外置 YAML 配置中定义引用，页面只填写引用名：
+显式 FTPS 默认使用端口 21。控制连接通过 `AUTH TLS` 升级，数据连接通过 `PROT P` 加密。连接配置须填写服务端叶证书 DER 编码的 SHA-256 摘要，格式为 `SHA256:` 后接无填充的 Base64。请通过可信渠道核对证书，证书更新后须创建新的连接修订。该信任仅用于配置此指纹的连接。
+
+连接管理保存协议、地址和登录凭证。「路由配置」顶部维护共享的中心预检和完成回调。推送配置按调用方和任务单 type 绑定目标连接、本地源目录和 FTP 目标目录。拉取配置每行绑定一个连接、一个 FTP 监听目录和独立的本地落地目录。可选本地目录须由管理员事先登记为受控别名。
 
 ```yaml
 platform:
@@ -69,21 +71,46 @@ platform:
 
 目录须已存在且没有链接。远端读取测试对象是读取根目录下的非空普通文件；未指定时不声称读取已验证。写探测子目录必须明确指定且已存在；留空不会写入。平台只在其中新建随机独占 `.sharing-probe-<随机编号>` 目录，写入 4096 字节随机内容，比较大小并完整回读 SHA-256，验证改名后再非递归清理。无需服务端 shell 或远端哈希命令。只读可单独用于拉取；只有写入、完整性、改名及清理全部满足时才显示严格推送条件通过。SFTP 按服务器实际提供的 statvfs / space-available 扩展记录可用字节 `BYTES:…`；无扩展或查询失败显示 `UNKNOWN`，FTP 无标准容量接口时也显示 `UNKNOWN`，不推断“充足”。
 
-检测从 POST 提交后异步执行，刷新列表查看阶段、时间、版本和残留路径。每连接遵守配置并发上限；全局最多 2 个检测、不排无限队列，忙时返回 429。单阶段超时 1—30 秒，总时限为其 6 倍；总超时后的迟到结果不能覆盖终态。服务重启将未完成检测标记为 `INTERRUPTED`，保留可能残留路径供人工核对，不自动删除归属不明的远端内容。检测不会代替后续任务的预检查。
+检测从 POST 提交后异步执行，连接列表自动显示检测结果，详情提供阶段、时间、版本和残留路径。每连接遵守配置并发上限；全局最多 2 个检测、不排无限队列，忙时返回 429。单阶段超时 1—30 秒，总时限为其 6 倍；总超时后的迟到结果不能覆盖终态。服务重启将未完成检测标记为 `INTERRUPTED`，保留可能残留路径供人工核对，不自动删除归属不明的远端内容。检测不会代替后续任务的预检查。
 
 FTP 总超时会关闭实际的数据 socket（包括读、写、列举及主动模式监听）和控制连接，持续有数据也不能绕过总时限；适配器不关闭调用方传入的流。`canRead` / 页面“读源检测”仅表示 `readRoot/readTestFile` 通过读取检测；写入探测文件回读成功只设置目标完整性结果。读源失败或未检测时可仍满足严格推送条件，但不能显示读取成功。
 
 ## PR4 推送
 
-PUSH 使用现有 Bearer 调用方、endpoint 授权和通知配置。连接须设置可写远端根目录、已存在的探测目录及本地源根目录引用。调用方先提交产品目录；预检固定每个文件的大小和 SHA-256，实际探测目标读写能力，通知接收端确认 PRECHECK 后才传输业务文件。目标业务文件完整回读核验，`_manifest.xml` 验证后才写入并核对 `_READY`。完成通知保留全部原产品和相对交付路径。接口字段与示例见 [任务契约](doc/contracts/transfer-api.md)。
+调度系统按原接口 2.1.2 至 2.1.4 提交 [XML 任务通知单](doc/contracts/provisional/legacy-xml.md)。平台按产品类型选择配置路由，并分别向调度系统的 `doAsk` 与 `doComplete` 地址发送 XML。
+
+PUSH 使用配置的调用方、连接范围和通知路由。网页绑定选择已存在的 FTP 目标目录和本地源目录，系统自动在目标目录预检权限。旧相对路由继续使用连接配置中的写入根和探测目录。预检固定每个文件的大小和 SHA-256，通知接收端确认 PRECHECK 后才传输业务文件。目标业务文件完整回读核验，`_manifest.xml` 验证后才写入并核对 `_READY`。完成通知保留全部原产品和相对交付路径。接口字段与示例见 [任务契约](doc/contracts/transfer-api.md)。
 
 默认拒绝零字节文件以及 `.tmp`、`.part`、`.crdownload` 文件；可在外置配置中使用 `platform.transfers.allow-zero-byte-files` 和 `platform.transfers.temporary-suffixes` 调整。生产方下发任务须代表其固定版本已就绪；无上游预期清单时，平台只能证明所观察集合固定，无法证明上游未漏生成文件。接收方按有效 `_READY` 和匹配的清单消费，需在联调中确认。关闭新 PUSH 受理可设置 `platform.transfers.push-intake-enabled=false`，处理器继续完成在途任务及通知，已发布数据保留；旧版本不能识别新状态时不可直接降级执行器。
+
+### Windows 推送与拉取联调工具
+
+双击 [PushPullTest.exe](tools/push-test/PushPullTest.exe)。工具使用 Windows 的 .NET Framework 4.8，在同一个窗口切换推送和拉取联调。
+
+**推送联调**
+
+1. 填写平台地址。平台配置了多个调用方时，填写用于本次推送的调用方名称。
+2. 点击「导入 XML」选中 UTF-8 任务通知单，也可填写产品类别和产品表，由工具生成 XML。手工填写时，还可浏览平台所用源根对应的本机文件夹，再添加其中的产品子目录，自动生成相对路径。由平台按产品类别配置选择连接、源根和目标目录。
+3. 工具连接本机平台时默认勾选「由本工具签收回调」。默认监听 `http://127.0.0.1:8787/restful/cloudyingyong/doAsk` 和 `http://127.0.0.1:8787/restful/cloudyingyong/doComplete`，须与「路由配置」顶部的中心回调地址一致。使用其他回调接收服务时可取消勾选。
+4. 点击「发起推送」。工具向 `POST /api/transfers/tasks` 提交 XML，通过响应的 `Location` 查询任务进度。窗口显示上传与校验进度、两条通知状态及交付相对路径。再次导入同一任务时查询原任务。平台收到成功的预检反馈签收后开始上传。
+
+**拉取联调**
+
+1. 切换「拉取联调」，点击「开始接收拉取回调」。确认工具地址与平台中心回调地址一致。
+2. 在 FTP 监听目录放入符合规则的测试文件，点击「打开平台拉取配置」，对目标规则执行「手动扫描」。使用首次基线策略的规则会跳过初次扫描已存在的文件。
+3. 工具显示 `doAsk` 文件清单并以 HTTP 204 确认。下载完成后显示同一任务号的 `doComplete` 和平台报告的交付地址。保持监听直到收齐回调，再点击「停止联调」。
+
+维护工具时，在 `tools/push-test` 下用 Windows PowerShell 执行以下命令生成单个可执行文件。
+
+```powershell
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /out:PushPullTest.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.Xml.Linq.dll Program.cs PushRun.cs PullRun.cs CallbackReceiver.cs
+```
 
 ## PR5 单次拉取
 
 PULL 使用统一任务入口，可引用管理员配置的稳定 `sourceId` 或已登记的 `listenerId`。数据单元、扫描层级、BASIC/HASH、就绪规则、交付根和业务访问映射由来源配置决定。一次调用只处理本次范围。缺少就绪条件时由原任务的 `nextRunAt` 重查。来源配置及 HASH 清单格式见 [任务接口契约](doc/contracts/transfer-api.md#pull-来源配置与源清单)。
 
-数据在 `tmp/transferId/` 下载、校验后发布到 `pending/transferId/`；接收端只消费含有效 `.sharing-complete` 的目录。通知给出配置映射下的 `dataLocation`，需由部署方配置共享挂载或读取服务并验证业务平台确实可访问；应用不会自动暴露本机目录。下载完成后保持待验收，认证接收方调用 `POST /api/sharing/pull/confirmations` 后才决定最终结果；验收先于通知 ACK 也有效。原数据与已发布目录默认保留。
+数据在 `tmp/transferId/` 下载、校验后发布到 `pending/transferId/`；接收端只消费含有效 `.sharing-complete` 的目录。通知给出配置映射下的 `dataLocation`，需由部署方配置共享挂载或读取服务并验证业务平台确实可访问；应用不会自动暴露本机目录。下载完成后保持待验收，配置的接收方通过 `POST /api/sharing/pull/confirmations` 提交结果；验收先于通知 ACK 也有效。原数据与已发布目录默认保留。
 
 PR5 的生产迁移为 `V5__pull_deliveries.sql`。关闭新拉取可设置 `platform.pulls.intake-enabled=false`，保留处理器、查询、通知及回执。实现与验收证据见 [PR5 实施记录](doc/pr/PR-05_实施记录.md)。
 
@@ -95,7 +122,7 @@ V6 新增精确清单字节、manifest 发布意图、路由快照和流量列�
 
 ## PR6 多目标拉取监听
 
-在外置 YAML 配好拉取来源后，打开 `/config/listeners`。选择来源、填写相对连接读取根的扫描路径，为同一 FTP/SFTP 连接配置多个独立监听。周期默认 60 秒，首次模式默认导入已有数据。选择首次基线时，仅在完整扫描后登记该监听范围的历史版本，后续版本按就绪规则拉取。编辑来源规则或目录时，页面要求确认保留历史，并按新范围扫描。部署沿用受限管理网络，公开 API 仍使用 Bearer、连接授权和来源授权。
+在 `/config/routes#pull-config` 新增或编辑拉取规则。填写 FTP 绝对目录，并选择本地落地目录、交付访问地址和首次扫描策略。新规则默认停用，周期 30 秒，首次扫描默认登记现有版本作为基线。同一连接可以配置多条独立规则。启停、手动扫描和运行记录都从本行进入。删除规则后保留已创建任务和历史记录。业务 API 继续校验连接和来源授权。
 
 ```yaml
 platform:
@@ -131,7 +158,7 @@ platform:
 
 有权限的操作员可补发指定未确认通知，或者提前核对待确认的发布结果。补发使用原通知 ID 和固定报文。发布核对只读取现存标记与冻结清单并验证。如果证据仍不足，原任务保持待核对，由正常恢复链继续处理。浏览器表单携带一次性请求标识，管理操作存入 `console_operation`。
 
-`/config/routes` 显示外置来源、路由与通知绑定的配置检查。`V8__operations_console.sql` 为增量迁移。若需撤掉新增运维操作，部署代理可限制 `/tasks/**/recheck` 与 `/tasks/**/resend` 的 POST，保留运行状态和原任务执行链。
+`/config/push` 配置回调地址和推送绑定，`/config/pull` 配置拉取目录和来源。推送回调显示协议、主机、端口和路径。网页推送路由优先于同名 YAML 路由，连接授权及回调协议、主机和端口沿用部署配置。`/config/routes` 可继续查看汇总。若需撤掉新增运维操作，部署代理可限制 `/tasks/**/recheck` 与 `/tasks/**/resend` 的 POST，保留运行状态和原任务执行链。
 
 ## PR8 部署与恢复
 
@@ -139,7 +166,7 @@ platform:
 
 ## 测试、迁移与回退
 
-纯单元、页面及真实 FTP/SFTP 适配器测试可执行 `./mvnw test`。`./mvnw -B clean verify` 必须设置 `TEST_DB_URL`、`TEST_DB_USERNAME`、`TEST_DB_PASSWORD`。默认 URL 数据库名须以 `_test` 结尾，禁止内嵌凭据、查询参数和片段，拒绝与 `DB_URL` 相同的连接。经明确授权后设置 `TEST_DB_ALLOW_LOCAL=true` 才允许回环地址上的同一非系统数据库。真实协议服务仅监听回环地址并使用临时目录。完整验收另设 `TEST_BROWSER_EXE` 指向 Chrome/Chromium，`TEST_PG_BIN` 指向 PostgreSQL 客户端工具目录。备份演练使用 `_test` 库和可建临时数据库的测试账号。测试覆盖 V1→V9、含固定推送记录的 V4→V9、测试专用 V10、实际进程和发布恢复、双协议、领取和重试。
+纯单元、页面及真实 FTP、FTPS 和 SFTP 适配器测试可执行 `./mvnw test`。`./mvnw -B clean verify` 必须设置 `TEST_DB_URL`、`TEST_DB_USERNAME`、`TEST_DB_PASSWORD`。默认 URL 数据库名须以 `_test` 结尾，禁止内嵌凭据、查询参数和片段，拒绝与 `DB_URL` 相同的连接。经明确授权后设置 `TEST_DB_ALLOW_LOCAL=true` 才允许回环地址上的同一非系统数据库。真实协议服务仅监听回环地址并使用临时目录。完整验收另设 `TEST_BROWSER_EXE` 指向 Chrome/Chromium，`TEST_PG_BIN` 指向 PostgreSQL 客户端工具目录。备份演练使用 `_test` 库和可建临时数据库的测试账号。测试覆盖 V1→V15、含固定推送记录的 V4→V15、测试专用 V16、实际进程和发布恢复、领取和重试。
 
 首次启动由 Flyway 在应用 schema 建立迁移历史与 `platform_metadata`，通过 `PlatformMetadata` 实体和 `JpaRepository` 读写。Hibernate 使用 `ddl-auto=validate` 校验映射，关闭 Open Session in View；不自动创建或修改表。V1 只保存平台元数据，不预建业务表。后续升级新增 Flyway 迁移，不改写已执行 SQL。JPA 改造兼容已有 V1 表，不需要删表或重新建库。测试专用迁移不进入应用 JAR。失败迁移直接阻止启动，不执行 Flyway clean。
 

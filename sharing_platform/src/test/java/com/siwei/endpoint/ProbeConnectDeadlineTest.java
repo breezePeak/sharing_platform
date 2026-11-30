@@ -17,9 +17,7 @@ import static org.mockito.Mockito.*;
 class ProbeConnectDeadlineTest {
     @ParameterizedTest @EnumSource(value = StreamingFtpServer.Fault.class, names = {"WELCOME", "AUTH"})
     void totalDeadlineReleasesBothWorkersDuringHandshake(StreamingFtpServer.Fault fault) throws Exception {
-        EndpointSettings settings = new EndpointSettings();
-        settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-        CredentialCipher cipher = new CredentialCipher(settings);
+        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
         EndpointRevision revision = new EndpointRevision();
         revision.id = UUID.randomUUID().toString(); revision.protocol = EndpointRevision.Protocol.FTP;
         revision.host = "127.0.0.1"; revision.username = "tester"; revision.auth = EndpointRevision.Auth.PASSWORD;
@@ -44,7 +42,7 @@ class ProbeConnectDeadlineTest {
         when(revisions.findById(revision.id)).thenReturn(Optional.of(revision));
         try (StreamingFtpServer server = new StreamingFtpServer(fault)) {
             revision.port = server.port();
-            ProbeRunner runner = new ProbeRunner(store, revisions, new RemoteFileClientFactory(cipher, settings));
+            ProbeRunner runner = new ProbeRunner(store, revisions, new RemoteFileClientFactory(cipher));
             try {
                 runner.start("endpoint", 1); runner.start("endpoint", 1);
                 StreamingFtpServer.await(() -> server.started.get() == 2, Duration.ofSeconds(3));

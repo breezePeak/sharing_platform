@@ -3,44 +3,118 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>来源与路由 · 数据共享平台</title>
+  <title>路由配置 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <h1>来源与路由</h1>
-    <div class="actions">
-      <a class="button button-secondary" th:href="@{/config/endpoints}">连接配置</a>
-      <a class="button button-secondary" th:href="@{/config/listeners}">监听配置</a>
-    </div>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>资源配置</span>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current">路由配置</span>
+        </nav>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1>路由配置</h1>
+        </div>
+      </div>
+
+      <section class="card route-section" id="callbacks" aria-labelledby="callbacks-title">
+        <div class="card-header">
+          <h2 class="card-title" id="callbacks-title">回调地址</h2>
+          <a class="btn btn-secondary btn-sm" th:href="@{/config/routes/center/edit}">配置中心回调</a>
+        </div>
+        <p class="card-body" th:if="${#maps.isEmpty(centerCallback)}">请配置中心平台的预检和完成回调。</p>
+        <div class="table-wrap" th:unless="${#maps.isEmpty(centerCallback)}">
+          <table class="data-table table-single-line">
+            <thead><tr><th>中心预检回调 doAsk</th><th>中心完成回调 doComplete</th></tr></thead>
+            <tbody><tr><td><code th:text="${centerCallback.feedbackAddress}"></code></td>
+              <td><code th:text="${centerCallback.completionAddress}"></code></td></tr></tbody>
+          </table>
+        </div>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(callbackRows)}">
+          <table class="data-table table-single-line">
+            <thead><tr><th>调用方</th><th>JSON 接口推送回调</th><th class="col-right">操作</th></tr></thead>
+            <tbody><tr th:each="callback : ${callbackRows}">
+              <td><code th:text="${callback.caller}"></code></td>
+              <td><code th:text="${callback.notifyAddress.isEmpty() ? '未登记' : callback.notifyAddress}"></code></td>
+              <td class="col-right"><a class="btn btn-secondary btn-sm" th:href="@{/config/push/callbacks/edit(caller=${callback.caller},jsonOnly=true)}">配置回调</a></td>
+            </tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card route-section" id="push-config" aria-labelledby="push-config-title">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title" id="push-config-title">推送配置</h2>
+            <span class="card-count" th:text="${#lists.size(routes)}">0</span>
+          </div>
+          <a class="btn btn-primary btn-sm" th:href="@{/config/push/routes/new}">新增推送路由</a>
+        </div>
+        <div class="card-body" th:if="${#lists.isEmpty(routes)}" style="text-align: center; color: var(--text-muted); padding: 24px;">
+          暂无已配置的推送路由。
+        </div>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(routes)}">
+          <table class="data-table table-single-line">
+            <thead>
+              <tr>
+                <th>调用方</th>
+                <th>任务单 type</th>
+                <th>启停 / 版本</th>
+                <th>目标连接</th>
+                <th>本地源目录</th>
+                <th>FTP 目标目录</th>
+                <th class="col-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="route : ${routes}">
+                <td th:text="${route.caller}"></td>
+                <td><code th:text="${route.type}"></code></td>
+                <td><div class="cell-inline">
+                  <span class="badge badge-dot"
+                        th:classappend="${route.enabled ? 'tone-success' : 'tone-neutral'}"
+                        th:text="${route.enabled ? '启用' : '停用'}"></span>
+                  <span class="cell-inline-sub num" th:text="|版本 ${route.version}|"></span>
+                </div></td>
+                <td th:text="${route.endpointName}"></td>
+                <td><code th:text="${route.source}"></code></td>
+                <td><code th:text="${route.target}"></code></td>
+                <td class="col-right">
+                  <a class="btn btn-secondary btn-sm" th:href="@{/config/push/routes/edit(caller=${route.caller},type=${route.type})}">编辑</a>
+                  <form class="inline-form" method="post" th:id="|archive-push-${routeStat.index}|" th:action="@{/config/push/routes/archive}">
+                    <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                    <input type="hidden" name="caller" th:value="${route.caller}">
+                    <input type="hidden" name="type" th:value="${route.type}">
+                    <input type="hidden" name="editVersion" th:value="${route.editVersion}">
+                    <button type="submit" class="btn btn-secondary btn-sm" th:attr="data-confirm-form=|archive-push-${routeStat.index}|"
+                            data-confirm-title="删除推送路由" data-confirm-message="删除后，此调用方与任务类型的绑定将停止接收新任务。"
+                            data-confirm-label="删除">删除</button>
+                  </form>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <th:block th:replace="~{config/pull-route-table :: table}"></th:block>
+    </main>
   </div>
-  <p class="field-hint">来源、路由和通知绑定由部署方维护在外置配置中。</p>
-  <section class="panel">
-    <h2>拉取来源</h2>
-    <p th:if="${#lists.isEmpty(sources)}">暂无已配置来源。</p>
-    <article class="console-detail" th:each="source : ${sources}">
-      <h3 th:text="${source.id}"></h3>
-      <p th:text="|${source.path} · ${source.unit} · ${source.validation} · 保存快照 ${source.revisions} 个|"></p>
-      <p th:text="|目标 ${source.target} · 接收方 ${source.recipient} · 授权 ${source.callers}|"></p>
-      <p th:text="${source.valid ? '配置校验通过' : '配置待修正'}"></p>
-    </article>
-  </section>
-  <section class="panel">
-    <h2>推送路由</h2>
-    <p th:if="${#lists.isEmpty(routes)}">暂无已配置路由。</p>
-    <article class="console-detail" th:each="route : ${routes}">
-      <h3 th:text="|${route.caller} / ${route.type}|"></h3>
-      <p th:text="|版本 ${route.version} · ${route.enabled ? '启用' : '停用'} · 连接 ${route.endpoint}|"></p>
-      <p th:text="|本地源 ${route.source} · 远端目标 ${route.target} · 通知 ${route.configured ? '已配置' : '待配置'}|"></p>
-    </article>
-  </section>
-  <section class="panel">
-    <h2>通知绑定</h2>
-    <p th:if="${#lists.isEmpty(recipients)}">暂无调用方。</p>
-    <p th:each="recipient : ${recipients}" th:text="|${recipient.caller} · ${recipient.configured ? '已配置通知' : '待配置通知'} · 连接 ${recipient.endpoints}|"></p>
-  </section>
-</main>
+</div>
+<dialog th:replace="~{fragments :: confirmModal}"></dialog>
 </body>
 </html>

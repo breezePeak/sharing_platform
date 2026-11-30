@@ -39,12 +39,14 @@ public class PushProcessor implements TaskProcessor {
         EndpointRevision endpoint = revisions.findById(task.endpointRevisionId).orElseThrow();
         TransferTaskRecord snapshot = store.snapshot(task.taskRecordId);
         JsonNode request = json.readTree(task.canonicalRequest);
+        JsonNode route = snapshot.pushRouteSnapshot == null ? json.createObjectNode() : json.readTree(snapshot.pushRouteSnapshot);
+        String configuredTarget = route.path("absoluteTargetPath").asText(null);
+        if (configuredTarget != null) endpoint = endpoint.forPushRoute(route.path("targetRoot").asText());
         String sourceCode = request.has("sourceCode") ? request.get("sourceCode").asText() : task.callerId;
         if (task.phase.equals("ACCEPTED")) {
             try {
                 if (!sourceCode.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw new IOException("INVALID_SOURCE_CODE");
-                String target = ControlledPaths.resolve(endpoint.writeRoot, request.get("targetPath").asText())
-                        + "/" + sourceCode + "/" + task.taskRecordId;
+                String target = taskTarget(endpoint.writeRoot, configuredTarget, request, sourceCode, task.taskRecordId);
                 Path source = ControlledPaths.localDirectory(snapshot.pushSourceRoot);
                 return precheck(task, endpoint, source, target);
             }
@@ -53,8 +55,7 @@ public class PushProcessor implements TaskProcessor {
             }
         }
         if (!sourceCode.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw new IOException("INVALID_SOURCE_CODE");
-        String target = ControlledPaths.resolve(endpoint.writeRoot, request.get("targetPath").asText())
-                + "/" + sourceCode + "/" + task.taskRecordId;
+        String target = taskTarget(endpoint.writeRoot, configuredTarget, request, sourceCode, task.taskRecordId);
         String frozenSource = snapshot.pushSourceRoot;
         if (frozenSource == null) throw new IllegalStateException("SOURCE_ROOT_NOT_FROZEN");
         String frozen = snapshot.pushManifestSha256;
@@ -67,13 +68,13 @@ public class PushProcessor implements TaskProcessor {
         if (!hex(hash(manifest)).equals(frozen)) throw new IllegalStateException("MANIFEST_CHANGED");
         try (RemoteFileClient remote = clients.connect(endpoint)) {
             if (snapshot.readOnlyRecheck) {
-                if (!published(remote, task, target, frozen, manifest))
+                if (!published(remote, task, endpoint.writeRoot, target, frozen, manifest))
                     return new Result("RECONCILING", "PUBLISHING", "PUBLICATION_UNKNOWN", null);
                 verifyTarget(remote, target, task, files, dirs);
                 return new Result("SUCCEEDED", "COMPLETE", null, null);
             }
-            recoverTemporary(remote, task, target, snapshot, manifest, ready(task, frozen));
-            if (published(remote, task, target, frozen, manifest)) {
+            recoverTemporary(remote, task, endpoint.writeRoot, target, snapshot, manifest, ready(task, frozen));
+            if (published(remote, task, endpoint.writeRoot, target, frozen, manifest)) {
                 verifyTarget(remote, target, task, files, dirs);
                 return new Result("SUCCEEDED", "COMPLETE", null, null);
             }
@@ -105,17 +106,24 @@ public class PushProcessor implements TaskProcessor {
                 }
                 remote.rename(temporary, target + "/_READY");
             } catch (IOException unknown) {
-                if (published(remote, task, target, frozen, manifest)) {
+                if (published(remote, task, endpoint.writeRoot, target, frozen, manifest)) {
                     verifyTarget(remote, target, task, files, dirs);
                     return new Result("SUCCEEDED", "COMPLETE", null, null);
                 }
                 return new Result("RECONCILING", "PUBLISHING", "PUBLICATION_UNKNOWN", null);
             }
-            if (!published(remote, task, target, frozen, manifest))
+            if (!published(remote, task, endpoint.writeRoot, target, frozen, manifest))
                 return new Result("RECONCILING", "PUBLISHING", "PUBLICATION_UNKNOWN", null);
             verifyTarget(remote, target, task, files, dirs);
             return new Result("SUCCEEDED", "COMPLETE", null, null);
         }
+    }
+
+    private static String taskTarget(String root, String configured, JsonNode request, String sourceCode, String taskId) {
+        String target = configured == null ? ControlledPaths.resolve(root, request.get("targetPath").asText())
+                : ControlledPaths.remoteRoot(configured);
+        if (target == null || !ControlledPaths.within(root, target)) throw new IllegalArgumentException();
+        return (target.equals("/") ? "" : target) + "/" + sourceCode + "/" + taskId;
     }
 
     private Result precheck(Task task, EndpointRevision endpoint, Path source, String target) throws Exception {
@@ -129,9 +137,10 @@ public class PushProcessor implements TaskProcessor {
         byte[] manifest = manifest(task, files, dirs);
         String digest = hex(hash(manifest));
         try (RemoteFileClient remote = clients.connect(endpoint)) {
-            String probeRoot = ControlledPaths.resolve(endpoint.writeRoot, endpoint.probeDirectory);
-            if (!remote.lstat(probeRoot).directory) throw new IOException("PROBE_DIRECTORY_REQUIRED");
-            String probe = probeRoot + "/.sharing-probe-" + UUID.randomUUID().toString().replace("-", "");
+            String probeRoot = endpoint.pushProbeRoot();
+            if (probeRoot.equals("/")) remote.list(probeRoot);
+            else if (!remote.lstat(probeRoot).directory) throw new IOException("TARGET_NOT_DIRECTORY");
+            String probe = (probeRoot.equals("/") ? "" : probeRoot) + "/.sharing-probe-" + UUID.randomUUID().toString().replace("-", "");
             remote.mkdir(probe);
             try {
                 byte[] check = "push-read-write-rename".getBytes(StandardCharsets.UTF_8);
@@ -158,7 +167,7 @@ public class PushProcessor implements TaskProcessor {
         List<TransferFileRecord> files = new ArrayList<>();
         Set<String> paths = new HashSet<>();
         Set<String> ids = new HashSet<>();
-        for (Map<String, Object> product : task.products) {
+        for (Map<String, Object> product : task.productPackages()) {
             String id = (String) product.get("product_id"), relative = (String) product.get("product_path");
             if (!ids.add(id.toLowerCase(Locale.ROOT))) throw new IOException("PRODUCT_ID_CASE_COLLISION");
             Path directory = localProduct(source, relative);
@@ -206,7 +215,7 @@ public class PushProcessor implements TaskProcessor {
 
     List<String> scanDirectories(Path source, Task task) throws IOException {
         List<String> dirs = new ArrayList<>();
-        for (Map<String, Object> product : task.products) {
+        for (Map<String, Object> product : task.productPackages()) {
             String id = (String) product.get("product_id");
             Path base = localProduct(source, (String) product.get("product_path"));
             Files.walkFileTree(base, new SimpleFileVisitor<>() {
@@ -292,21 +301,20 @@ public class PushProcessor implements TaskProcessor {
         }
     }
 
-    private boolean published(RemoteFileClient remote, Task task, String target, String sha, byte[] manifest) throws IOException {
+    private boolean published(RemoteFileClient remote, Task task, String configured, String target, String sha, byte[] manifest) throws IOException {
         String root = store.snapshot(task.taskRecordId).pushTargetRoot;
         if (root == null || !root.equals(target)) throw new IOException("TARGET_SNAPSHOT_CHANGED");
-        String configured = revisions.findById(task.endpointRevisionId).orElseThrow().writeRoot;
         if (!exists(remote, configured, target) || !exists(remote, configured, target + "/_READY")) return false;
         verifyBytes(remote, target + "/_READY", ready(task, sha));
         verifyBytes(remote, target + "/_manifest.xml", manifest);
         return true;
     }
 
-    private void recoverTemporary(RemoteFileClient remote, Task task, String target, TransferTaskRecord snapshot,
+    private void recoverTemporary(RemoteFileClient remote, Task task, String configured, String target, TransferTaskRecord snapshot,
                                   byte[] manifest, byte[] ready) throws IOException {
         if (!target.equals(snapshot.pushTargetRoot) || snapshot.pushManifestSha256 == null)
             throw new IOException("TARGET_SNAPSHOT_CHANGED");
-        if (!exists(remote, revisions.findById(task.endpointRevisionId).orElseThrow().writeRoot, target)) return;
+        if (!exists(remote, configured, target)) return;
         recoverTemporary(remote, target, ".sharing-manifest-" + task.taskRecordId, manifest,
                 snapshot.pushManifestIntent || snapshot.pushPublishIntent);
         recoverTemporary(remote, target, ".sharing-ready-" + task.taskRecordId, ready, snapshot.pushPublishIntent);
@@ -376,6 +384,7 @@ public class PushProcessor implements TaskProcessor {
     }
 
     private static boolean exists(RemoteFileClient remote, String root, String path) throws IOException {
+        if (!ControlledPaths.within(root, path)) return false;
         if (path.equals(root)) return true;
         int slash = path.lastIndexOf('/');
         String parent = slash == 0 ? "/" : path.substring(0, slash);
@@ -404,14 +413,14 @@ public class PushProcessor implements TaskProcessor {
 
     static byte[] manifest(Task task, List<TransferFileRecord> files, List<String> dirs) {
         StringBuilder xml = new StringBuilder("<manifest version=\"1\" taskId=\"").append(task.taskRecordId).append("\" productCount=\"")
-                .append(task.products.size()).append("\">");
+                .append(task.productPackages().size()).append("\">");
         for (String dir : dirs) xml.append("<directory path=\"").append(escape(dir)).append("\"/>");
         for (TransferFileRecord f : files) xml.append("<file productId=\"").append(escape(f.product)).append("\" path=\"")
                 .append(escape(f.path)).append("\" size=\"").append(f.size).append("\" sha256=\"").append(f.sha).append("\"/>");
         return xml.append("</manifest>").toString().getBytes(StandardCharsets.UTF_8);
     }
     private static byte[] ready(Task task, String sha) {
-        return ("taskId=" + task.taskRecordId + "\nmanifestSha256=" + sha + "\nproductCount=" + task.products.size() + "\n").getBytes(StandardCharsets.UTF_8);
+        return ("taskId=" + task.taskRecordId + "\nmanifestSha256=" + sha + "\nproductCount=" + task.productPackages().size() + "\n").getBytes(StandardCharsets.UTF_8);
     }
     private static String escape(String value) { return value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;"); }
     private static String safeReason(Exception error) {

@@ -3,45 +3,162 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>监听运行 · 数据共享平台</title>
+  <title>监听运行记录 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <h1 th:text="${listener.name}"></h1>
-    <div class="actions">
-      <a th:if="${runs == null}" class="button button-secondary"
-         th:href="@{/config/listeners/{id}/runs(id=${listener.id})}">返回运行记录</a>
-      <a class="button button-secondary" th:href="@{/config/listeners}">返回监听列表</a>
-    </div>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>资源配置</span>
+          <span class="breadcrumb-sep">/</span>
+          <a th:href="@{/config/routes#pull-config}">拉取配置</a>
+          <span class="breadcrumb-sep">/</span>
+          <a th:if="${runs == null}" th:href="@{/config/listeners/{id}/runs(id=${listener.id})}" th:text="${listener.name}">监听</a>
+          <span th:if="${runs == null}" class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current" th:text="${runs == null ? '扫描关联任务' : listener.name}">运行记录</span>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <a th:if="${runs == null}" class="btn btn-secondary"
+           th:href="@{/config/listeners/{id}/runs(id=${listener.id})}">返回运行记录</a>
+        <a class="btn btn-secondary" th:href="@{/config/routes#pull-config}">返回拉取配置</a>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1 th:text="${listener.name}">监听名称</h1>
+          <p class="page-subtitle">
+            <span>来源</span> <code th:text="${listener.source_id}"></code>
+            <span class="meta-divider">·</span>
+            <span>扫描路径</span> <code th:text="${listener.source_path}"></code>
+            <span class="meta-divider">·</span>
+            <span class="num" th:text="|当前规则版本 v${listener.revision}|"></span>
+          </p>
+        </div>
+        <div class="btn-group">
+          <a class="btn btn-secondary" th:unless="${listener.archived}" th:href="@{/config/routes/pull/{id}/edit(id=${listener.id})}">编辑规则</a>
+        </div>
+      </div>
+
+      <!-- 最近扫描流水表 -->
+      <section class="card" th:if="${runs != null}">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">最近扫描流水</h2>
+            <span class="card-count" th:text="${#lists.size(runs)}">0</span>
+          </div>
+        </div>
+        <div class="card-body" th:if="${#lists.isEmpty(runs)}" style="text-align: center; color: var(--text-muted); padding: 28px;">
+          尚无扫描记录。
+        </div>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(runs)}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>开始时间</th>
+                <th>触发 / 状态</th>
+                <th>配置版本与路径</th>
+                <th>耗时</th>
+                <th>发现与交付统计</th>
+                <th class="col-right">关联任务</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="run : ${runs}">
+                <td class="mono" style="font-size: 12px;" th:text="${ui.time(run.started_at)}"></td>
+                <td>
+                  <div class="btn-group">
+                    <span class="badge tone-neutral" th:text="${ui.trigger(run.trigger_type)}"></span>
+                    <span class="badge badge-dot"
+                          th:classappend="${ui.tone(run.status)}"
+                          th:text="${ui.listenerRunStatus(run.status)}"></span>
+                  </div>
+                  <div class="cell-sub mono" th:if="${run.error_type != null}" style="color: var(--danger-fg);" th:text="${run.error_type}"></div>
+                  <div class="cell-sub" th:if="${run.coalesced_reason != null}" th:text="${ui.coalesced(run.coalesced_reason)}"></div>
+                </td>
+                <td>
+                  <code th:text="${run.source_path}"></code>
+                  <span class="cell-sub num" th:text="|规则 v${run.revision}|"></span>
+                </td>
+                <td class="num" th:text="${run.elapsed_seconds != null ? ui.duration(run.elapsed_seconds) : '-'}"></td>
+                <td class="num" style="font-size: 12.5px;"
+                    th:text="|候选 ${run.candidate_count} · 等待 ${run.waiting_count} · 新版本 ${run.new_version_count} · 新建 ${run.created_count} · 复用 ${run.reused_count}|"></td>
+                <td class="col-right">
+                  <a class="btn btn-secondary btn-sm"
+                     th:if="${run.created_task_count + run.reused_task_count > 0}"
+                     th:href="@{/config/listeners/{id}/runs/{run}/tasks(id=${listener.id},run=${run.id})}"
+                     th:text="|查看任务（新 ${run.created_task_count} / 复 ${run.reused_task_count}）|"></a>
+                  <span th:if="${run.created_task_count + run.reused_task_count == 0}" style="color: var(--text-muted);">-</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 关联任务表 -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title" th:text="${runs == null ? '本次扫描关联任务' : '引用本监听的 API 任务'}">关联任务</h2>
+            <span class="card-count" th:text="${#lists.size(tasks)}">0</span>
+          </div>
+        </div>
+        <div class="card-body" th:if="${#lists.isEmpty(tasks)}" style="text-align: center; color: var(--text-muted); padding: 28px;">
+          暂无关联任务。
+        </div>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(tasks)}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>外部任务编号</th>
+                <th>内部任务 ID</th>
+                <th>触发方式</th>
+                <th>执行状态</th>
+                <th>验收状态</th>
+                <th class="col-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="task : ${tasks}">
+                <td>
+                  <a class="cell-main mono" th:href="@{/tasks/{id}(id=${task.id})}" th:text="${task.external_task_id}"></a>
+                  <div class="cell-sub mono" th:if="${task.error_type != null}" style="color: var(--danger-fg);" th:text="${task.error_type}"></div>
+                </td>
+                <td>
+                  <code th:text="${ui.shortId(task.id)}" th:title="${task.id}"></code>
+                </td>
+                <td><span class="badge tone-neutral" th:text="${ui.trigger(task.trigger_type)}"></span></td>
+                <td>
+                  <span class="badge badge-dot"
+                        th:classappend="${ui.tone(task.status)}"
+                        th:text="${ui.taskStatus(task.status)}"></span>
+                </td>
+                <td>
+                  <span class="badge"
+                        th:classappend="${ui.tone(task.acceptance_status)}"
+                        th:text="${ui.acceptance(task.acceptance_status)}"></span>
+                </td>
+                <td class="col-right">
+                  <a class="btn btn-secondary btn-sm" th:href="@{/tasks/{id}(id=${task.id})}">查看详情</a>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
   </div>
-  <section th:if="${runs != null}">
-    <h2>最近扫描</h2>
-    <p th:if="${#lists.isEmpty(runs)}">尚无扫描记录。</p>
-    <article class="panel" th:each="run : ${runs}">
-      <h3><time th:text="${run.started_at}"></time> · <span th:text="${run.status}"></span></h3>
-      <p th:text="|${run.trigger_type} · 配置版本 ${run.revision} · ${run.source_path}|"></p>
-      <p th:if="${run.elapsed_seconds != null}" th:text="|耗时 ${run.elapsed_seconds} 秒|"></p>
-      <p th:if="${run.error_type != null}" th:text="${run.error_type}"></p>
-      <p th:if="${run.coalesced_reason != null}" th:text="${run.coalesced_reason}"></p>
-      <p th:text="|候选 ${run.candidate_count} · 等待 ${run.waiting_count} · 新版本 ${run.new_version_count} · 新建交付 ${run.created_count} · 复用交付 ${run.reused_count}|"></p>
-      <a th:if="${run.created_task_count + run.reused_task_count > 0}"
-         th:href="@{/config/listeners/{id}/runs/{run}/tasks(id=${listener.id},run=${run.id})}"
-         th:text="|关联任务（新建 ${run.created_task_count}，复用 ${run.reused_task_count}）|"></a>
-    </article>
-  </section>
-  <section>
-    <h2 th:text="${runs == null ? '扫描关联任务' : '引用本监听的 API 任务'}"></h2>
-    <p th:if="${#lists.isEmpty(tasks)}">暂无关联任务。</p>
-    <article class="panel" th:each="task : ${tasks}">
-      <h3><a th:href="@{/tasks/{id}(id=${task.id})}" th:text="${task.external_task_id}"></a></h3>
-      <p>任务记录 <code th:text="${task.id}"></code></p>
-      <p th:text="|${task.trigger_type} · 执行 ${task.status} · 验收 ${task.acceptance_status}|"></p>
-      <p th:if="${task.error_type != null}" th:text="${task.error_type}"></p>
-    </article>
-  </section>
-</main>
+</div>
 </body>
 </html>

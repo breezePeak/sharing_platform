@@ -3,11 +3,13 @@ package com.siwei;
 import java.io.*;
 import java.nio.file.*;
 import java.security.*;
+import java.security.cert.Certificate;
 import java.util.*;
 import com.siwei.endpoint.*;
 import org.apache.ftpserver.*;
 import org.apache.ftpserver.ftplet.*;
 import org.apache.ftpserver.listener.ListenerFactory;
+import org.apache.ftpserver.ssl.SslConfigurationFactory;
 import org.apache.ftpserver.usermanager.impl.*;
 import org.apache.sshd.common.config.keys.KeyUtils;
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory;
@@ -38,10 +40,19 @@ public final class ProtocolServers implements AutoCloseable {
         }
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA"); generator.initialize(2048);
         hostKey = generator.generateKeyPair(); userKey = generator.generateKeyPair();
-        fingerprint = KeyUtils.getFingerPrint(hostKey.getPublic());
-        if (protocol == EndpointRevision.Protocol.FTP) {
+        if (protocol != EndpointRevision.Protocol.SFTP) {
             FtpServerFactory factory = new FtpServerFactory();
             ListenerFactory listener = new ListenerFactory(); listener.setServerAddress("127.0.0.1"); listener.setPort(0);
+            if (protocol == EndpointRevision.Protocol.FTPS) {
+                Path store = FtpsIdentity.KEYSTORE;
+                SslConfigurationFactory ssl = new SslConfigurationFactory();
+                ssl.setKeystoreFile(store.toFile()); ssl.setKeystoreType("PKCS12"); ssl.setKeystorePassword(PASSWORD);
+                listener.setSslConfiguration(ssl.createSslConfiguration());
+                KeyStore keys = KeyStore.getInstance(store.toFile(), PASSWORD.toCharArray());
+                Certificate certificate = keys.getCertificate("ftps");
+                fingerprint = "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(
+                        MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()));
+            } else fingerprint = null;
             factory.addListener("default", listener.createListener());
             BaseUser user = new BaseUser(); user.setName("tester"); user.setPassword(PASSWORD);
             user.setHomeDirectory(root.toString()); user.setAuthorities(Collections.singletonList(new WritePermission()));
@@ -69,6 +80,7 @@ public final class ProtocolServers implements AutoCloseable {
             ftp = factory.createServer(); ftp.start();
             port = factory.getListener("default").getPort();
         } else {
+            fingerprint = KeyUtils.getFingerPrint(hostKey.getPublic());
             ssh = SshServer.setUpDefaultServer(); ssh.setHost("127.0.0.1"); ssh.setPort(0);
             ssh.setKeyPairProvider(KeyPairProvider.wrap(hostKey));
             ssh.setPasswordAuthenticator((user, password, session) -> user.equals("tester") && password.equals(PASSWORD));
@@ -117,12 +129,34 @@ public final class ProtocolServers implements AutoCloseable {
         f.name = "local test"; f.protocol = protocol; f.host = "127.0.0.1"; f.port = port;
         f.username = "tester"; f.password = PASSWORD; f.readRoot = "/"; f.readTestFile = "sample.bin";
         f.writeRoot = "/"; f.probeDirectory = "probe"; f.timeoutSeconds = 2; f.isolatedFtpRoot = true;
-        if (protocol == EndpointRevision.Protocol.SFTP) f.fingerprint = fingerprint;
+        f.fingerprint = fingerprint;
         return f;
     }
 
     @Override public void close() throws IOException {
         if (ftp != null) ftp.stop();
         if (ssh != null) ssh.stop(true);
+    }
+
+    private static final class FtpsIdentity {
+        private static final Path KEYSTORE = generate();
+
+        private static Path generate() {
+            try {
+                Path directory = Files.createTempDirectory("sharing-ftps-test-");
+                Path store = directory.resolve("test.p12");
+                directory.toFile().deleteOnExit(); store.toFile().deleteOnExit();
+                Path keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
+                Process process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "ftps", "-keyalg", "RSA",
+                        "-dname", "CN=sharing-ftps-test", "-storetype", "PKCS12", "-keystore", store.toString(),
+                        "-storepass", PASSWORD, "-validity", "2").redirectErrorStream(true).start();
+                byte[] output = process.getInputStream().readAllBytes();
+                if (process.waitFor() != 0) throw new IOException(new String(output, java.nio.charset.StandardCharsets.UTF_8));
+                return store;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            } catch (IOException e) { throw new IllegalStateException(e); }
+        }
     }
 }

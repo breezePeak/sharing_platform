@@ -120,6 +120,10 @@ public class TaskWorker {
     }
 
     private void finish(Task task, String claim, TaskProcessor.Result result) {
+        if (task.schedulerPull) {
+            ((PullProcessor) processors.get("PULL")).finishScheduler(task, claim, result);
+            return;
+        }
         if (task.direction.equals("PULL") && Set.of("WAITING_SOURCE", "WAITING_ACCEPTANCE", "NO_NEW_DATA", "SUCCEEDED").contains(result.status)) {
             ((PullProcessor) processors.get("PULL")).finish(task.taskRecordId, claim);
             return;
@@ -135,8 +139,14 @@ public class TaskWorker {
             String stage = result.status.equals("WAITING_FEEDBACK") || result.status.equals("REJECTED") ? "PRECHECK" : "COMPLETE";
             String recipient = taskRecords.findById(task.taskRecordId).orElseThrow().notificationUrl;
             String notificationId = UUID.randomUUID().toString();
+            String protocol = task.entryType;
             String payload;
-            if (task.entryType.equals("XML")) payload = LegacyXml.notification(notificationId, task, stage, result);
+            if (task.xmlCompletionUrl != null) {
+                if (stage.equals("COMPLETE")) recipient = task.xmlCompletionUrl;
+                protocol = LegacyXml.SCHEDULER_PROTOCOL;
+                payload = LegacyXml.schedulerNotification(task, stage, result);
+            }
+            else if (task.entryType.equals("XML")) payload = LegacyXml.notification(notificationId, task, stage, result);
             else {
                 var notice = json.createObjectNode();
                 notice.put("notificationId", notificationId); notice.put("taskRecordId", task.taskRecordId);
@@ -156,7 +166,7 @@ public class TaskWorker {
                 payload = notice.toString();
             }
             int inserted = db.insertNotification(notificationId, task.taskRecordId, stage, result.status,
-                    task.entryType, recipient, payload, sha256(payload));
+                    protocol, recipient, payload, sha256(payload));
             if (inserted == 0 && !result.status.equals(notificationRecords.findByTaskIdAndStage(task.taskRecordId, stage).resultStatus))
                 throw new IllegalStateException("Conflicting stage result");
         });
@@ -171,7 +181,10 @@ public class TaskWorker {
         } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
-    private static String safe(Exception error) {
+    static String safe(Exception error) {
+        String message = error.getMessage();
+        if (error instanceof IOException && message != null && message.matches("[A-Z][A-Z0-9_]{0,47}_FTP_[1-5][0-9]{2}"))
+            return message;
         return error.getClass().getSimpleName();
     }
 

@@ -27,6 +27,17 @@ class PushProcessorTest {
                 .isInstanceOf(java.io.IOException.class).hasMessage("PRODUCT_PATH_OVERLAP");
     }
 
+    @Test void repeatedSchedulerProductsAreTransferredOnce() throws Exception {
+        Files.createDirectories(root.resolve("a/nested"));
+        Files.writeString(root.resolve("a/nested/data.bin"), "original");
+        Task task = task("a");
+        task.xmlCompletionUrl = "http://127.0.0.1/doComplete";
+        task.products.add(task.products.get(0));
+        assertThat(processor.scan(root, task)).hasSize(1);
+        assertThat(processor.scanDirectories(root, task)).containsExactly("p0/nested");
+        assertThat(task.products).hasSize(2);
+    }
+
     @Test void changedContentWithSameSizeCannotMatchFrozenSnapshot() throws Exception {
         Files.createDirectories(root.resolve("a"));
         Path file = root.resolve("a/data.bin");

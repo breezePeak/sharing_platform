@@ -3,7 +3,6 @@ package com.siwei.transfer;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.siwei.endpoint.Endpoint;
 import com.siwei.endpoint.EndpointRevision;
-import com.siwei.protocol.ControlledPaths;
 import com.siwei.protocol.RemoteFileClientFactory;
 import java.io.IOException;
 import java.sql.Timestamp;
@@ -63,7 +62,7 @@ public class PullListenerScanner {
         recover(now);
         db.update("WITH due AS (SELECT s.id,CASE WHEN l.manual_pending THEN 'MANUAL_QUEUED' ELSE 'PERIOD_COALESCED' END AS reason "
                 + "FROM pull_listener_run s JOIN pull_listener l ON l.id=s.listener_id "
-                + "WHERE s.status='SCANNING' AND s.coalesced_reason IS NULL AND "
+                + "WHERE s.status='SCANNING' AND s.coalesced_reason IS NULL AND NOT l.archived AND "
                 + "(l.manual_pending OR (? AND l.enabled AND l.next_run_at<=?)) FOR UPDATE OF s SKIP LOCKED) "
                 + "UPDATE pull_listener_run s SET coalesced_reason=due.reason FROM due WHERE s.id=due.id", scheduleEnabled, now);
         int slots = executor.getMaximumPoolSize() - active.size();
@@ -71,7 +70,7 @@ public class PullListenerScanner {
         List<Map<String, Object>> due = db.rows("SELECT l.id,r.endpoint_id,"
                 + "row_number() OVER (PARTITION BY r.endpoint_id ORDER BY l.last_started_at NULLS FIRST,l.next_run_at,l.id) AS priority,"
                 + "l.last_started_at,l.next_run_at FROM pull_listener l JOIN pull_listener_revision r ON r.listener_id=l.id AND l.revision=r.revision "
-                + "JOIN endpoint e ON e.id=r.endpoint_id WHERE e.enabled AND "
+                + "JOIN endpoint e ON e.id=r.endpoint_id WHERE e.enabled AND NOT l.archived AND "
                 + "(l.manual_pending OR (? AND l.enabled AND l.next_run_at<=?)) "
                 + "AND NOT EXISTS (SELECT 1 FROM pull_listener_run WHERE listener_id=l.id AND status='SCANNING') "
                 + "ORDER BY priority,l.last_started_at NULLS FIRST,l.next_run_at,l.id LIMIT 100", scheduleEnabled, now);
@@ -99,7 +98,7 @@ public class PullListenerScanner {
                 + "WHERE r.endpoint_id=? AND s.status='SCANNING'", endpointId), "n") >= Math.min(perEndpoint, revision.concurrency)) return null;
         Instant now = clock.instant();
         Timestamp stamp = Timestamp.from(now);
-        var eligible = db.rows(PullListenerService.CURRENT + " WHERE l.id=? AND "
+        var eligible = db.rows(PullListenerService.CURRENT + " WHERE l.id=? AND NOT l.archived AND "
                 + "(l.manual_pending OR (? AND l.enabled AND l.next_run_at<=?)) FOR UPDATE OF l", id, scheduleEnabled, stamp);
         if (eligible.isEmpty()) return null;
         var row = eligible.get(0);
@@ -119,10 +118,11 @@ public class PullListenerScanner {
     private void scan(Run run) {
         try {
             ObjectNode config = listeners.checkedSnapshot(run.snapshot, run.endpoint);
-            String path = ControlledPaths.resolve(run.endpoint.readRoot, run.scope);
+            String root = config.path("remoteRoot").asText();
+            String path = PullSettings.resolveScope(root, run.scope);
             Map<String, ObjectNode> observations = new LinkedHashMap<>();
             int entries = 0;
-            try (var remote = clients.connect(run.endpoint)) {
+            try (var remote = clients.connect(config.path("routeManaged").asBoolean() ? run.endpoint.forPullRoute(root) : run.endpoint)) {
                 List<String> paths = pulls.discover(remote, path, config);
                 if (paths == null) throw new PullProcessor.NotReady("SOURCE_MISSING");
                 for (String unit : paths) {
@@ -150,7 +150,7 @@ public class PullListenerScanner {
         var current = listeners.require(PullListenerService.CURRENT + " WHERE l.id=? FOR UPDATE OF l", run.listener);
         if (db.rows("SELECT id FROM pull_listener_run WHERE id=? AND status='SCANNING' FOR UPDATE", run.id).isEmpty()) return;
         if (!endpoint.enabled) throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "ENDPOINT_DISABLED");
-        if (PullListenerService.number(current, "revision") != run.version
+        if (Boolean.TRUE.equals(current.get("archived")) || PullListenerService.number(current, "revision") != run.version
                 || ("SCHEDULE".equals(run.trigger) && !(Boolean) current.get("enabled")))
             throw TaskService.error(org.springframework.http.HttpStatus.CONFLICT, "SCAN_SUPERSEDED");
         boolean initialize = current.get("initialized_at") == null;
@@ -228,7 +228,7 @@ public class PullListenerScanner {
             if (rows.isEmpty()) return;
             db.update("UPDATE pull_listener_run SET status='INTERRUPTED',ended_at=?,error_type=? WHERE id=?",
                     now, rejected ? "SCAN_POOL_BUSY" : "SCAN_LEASE_EXPIRED", id);
-            db.update("UPDATE pull_listener SET manual_pending=manual_pending OR ?,next_run_at=LEAST(next_run_at,cast(? AS timestamptz)) WHERE id=?",
+            db.update("UPDATE pull_listener SET manual_pending=manual_pending OR ?,next_run_at=LEAST(next_run_at,cast(? AS timestamptz)) WHERE id=? AND NOT archived",
                     "MANUAL".equals(rows.get(0).get("trigger_type")), now, listener);
         });
     }

@@ -3,57 +3,259 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>当前服务 · 数据共享平台</title>
+  <title>运行态势 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <h1>当前服务</h1>
-    <div class="actions">
-      <a class="button button-secondary" th:href="@{/config/endpoints}">连接配置</a>
-      <a class="button button-secondary" th:href="@{/config/listeners}">监听配置</a>
-    </div>
-  </div>
-  <section class="empty" th:if="${#lists.isEmpty(services)}"><h2>暂无配置服务</h2></section>
-  <article class="endpoint-card" th:each="service : ${services}">
-    <div class="endpoint-card-header">
-      <div>
-        <div class="endpoint-title-row">
-          <span class="badge badge-protocol" th:text="${service.protocol}"></span>
-          <h2 th:text="${service.name}"></h2>
-          <span th:class="${service.enabled ? 'badge badge-enabled' : 'badge badge-disabled'}"
-                th:text="${service.enabled ? '已启用' : '已停用'}"></span>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>监控运维</span>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current">运行态势</span>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <a class="btn btn-secondary" th:href="@{/tasks}">任务中心</a>
+        <a class="btn btn-primary" th:href="@{/config/endpoints/new}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>新增连接</span>
+        </a>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1>运行态势</h1>
+          <p class="page-subtitle">实时查看远端连接健康观测、关联拉取监听状态及任务运转概览。</p>
         </div>
-        <p class="endpoint-meta" th:text="|${service.host} · 端口 ${service.port} · 配置版本 ${service.revision}|"></p>
       </div>
-      <div class="actions">
-        <a class="button button-secondary" th:href="@{/config/endpoints/{id}(id=${service.id})}">编辑</a>
-        <a class="button button-secondary" th:href="@{/tasks(endpoint=${service.id})}">关联任务</a>
-      </div>
-    </div>
-    <div class="probe-section">
-      <p th:if="${service.probe_status == null}">连接观测未知，尚无检测记录</p>
-      <div th:if="${service.probe_status != null}">
-        <p><strong th:text="${service.probe_status}"></strong>
-          <span th:if="${service.stale}"> · 旧配置或超过 15 分钟的观测</span>
-          <time th:text="${service.finished_at ?: service.started_at}"></time></p>
-        <p th:text="|读取 ${service.can_read} · 写入 ${service.can_write} · 完整性 ${service.verified} · 改名 ${service.can_rename}|"></p>
-        <pre th:if="${!#strings.isEmpty(service.details)}" th:text="${service.details}"></pre>
-      </div>
-      <h3>拉取监听</h3>
-      <p th:if="${#lists.isEmpty(service.listeners)}">暂无监听</p>
-      <div class="console-listener" th:each="listener : ${service.listeners}">
-        <a th:href="@{/config/listeners/{id}/runs(id=${listener.id})}" th:text="${listener.name}"></a>
-        <span th:text="|${listener.enabled ? '启用' : '停用'} · ${listener.run_status ?: '尚未扫描'} · ${listener.source_path}|"></span>
-        <p th:if="${listener.started_at != null}"
-           th:text="|最近 ${listener.started_at} · 候选 ${listener.candidate_count} · 新建 ${listener.created_count} · 复用 ${listener.reused_count}|"></p>
-        <p th:if="${listener.enabled && service.enabled}" th:text="|计划 ${listener.next_run_at}|"></p>
-        <p th:if="${listener.error_type != null}" th:text="${listener.error_type}"></p>
-      </div>
-    </div>
-  </article>
-</main>
+
+      <!-- 顶部 KPI 总览 -->
+      <section class="kpi-grid" th:if="${stats != null}" aria-label="平台运行概览">
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span>远端连接</span>
+            <span class="kpi-icon tone-info" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="1.8"/><rect x="2" y="14" width="20" height="7" rx="1.8"/></svg>
+            </span>
+          </div>
+          <div class="kpi-value">
+            <span th:text="${stats.enabledEndpoints}">0</span><span class="kpi-denom" th:text="|/ ${stats.totalEndpoints}|">/ 0</span>
+          </div>
+          <div class="kpi-foot">
+            <span>已启用节点</span>
+            <a th:href="@{/config/endpoints}">管理连接 →</a>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span>连通健康</span>
+            <span class="kpi-icon" th:classappend="${stats.warnEndpoints > 0 ? 'tone-warning' : 'tone-success'}" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </span>
+          </div>
+          <div class="kpi-value" th:text="${stats.healthyEndpoints}">0</div>
+          <div class="kpi-foot">
+            <span>近期观测有效</span>
+            <span th:if="${stats.warnEndpoints > 0}" style="color: var(--warn-fg);">· 待检或过期 <strong th:text="${stats.warnEndpoints}">0</strong></span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span>拉取监听</span>
+            <span class="kpi-icon tone-success" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+            </span>
+          </div>
+          <div class="kpi-value">
+            <span th:text="${stats.enabledListeners}">0</span><span class="kpi-denom" th:text="|/ ${stats.totalListeners}|">/ 0</span>
+          </div>
+          <div class="kpi-foot">
+            <span>已启用规则</span>
+            <a th:href="@{/config/routes#pull-config}">查看拉取配置 →</a>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span>任务与待办</span>
+            <span class="kpi-icon" th:classappend="${stats.failedTasks > 0 ? 'tone-danger' : (stats.attentionTasks > 0 ? 'tone-warning' : 'tone-info')}" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            </span>
+          </div>
+          <div class="kpi-value" th:text="${stats.activeTasks}">0</div>
+          <div class="kpi-foot">
+            <span>进行中</span>
+            <span>· 待验收/核对 <strong th:text="${stats.attentionTasks}">0</strong></span>
+            <span th:if="${stats.failedTasks > 0}" style="color: var(--danger-fg);">· 失败 <strong th:text="${stats.failedTasks}">0</strong></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 空状态 -->
+      <section class="empty-state" th:if="${#lists.isEmpty(services)}">
+        <div class="empty-state-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/>
+          </svg>
+        </div>
+        <h2>暂无配置服务</h2>
+        <p>请先添加 FTP / FTPS / SFTP 远端连接节点，即可在此统一观测链路健康与拉取监听运行情况。</p>
+        <div class="btn-group" style="margin-top: 6px;">
+          <a class="btn btn-primary" th:href="@{/config/endpoints/new}">新增传输连接</a>
+          <a class="btn btn-secondary" th:href="@{/config/routes}">查看路由配置</a>
+        </div>
+      </section>
+
+      <!-- 服务节点健康台账 -->
+      <section class="node-list" th:unless="${#lists.isEmpty(services)}" aria-label="服务节点列表">
+        <article class="node-card" th:each="service : ${services}">
+          <div class="node-head">
+            <div class="node-identity">
+              <div class="node-title-row">
+                <span class="proto-tag" th:classappend="|proto-${service.protocol}|" th:text="${service.protocol}">FTP</span>
+                <h2 class="node-title" th:text="${service.name}">服务名称</h2>
+                <span class="badge badge-dot"
+                      th:classappend="${service.enabled ? 'tone-success' : 'tone-neutral'}"
+                      th:text="${service.enabled ? '已启用' : '已停用'}">已启用</span>
+              </div>
+              <div class="node-meta">
+                <span class="mono" th:text="|${service.host}:${service.port}|">127.0.0.1:21</span>
+                <span class="meta-divider">·</span>
+                <span class="num" th:text="|修订 v${service.revision}|">修订 v1</span>
+              </div>
+            </div>
+            <div class="btn-group">
+              <a class="btn btn-secondary btn-sm" th:href="@{/tasks(endpoint=${service.id})}">关联任务</a>
+              <a class="btn btn-secondary btn-sm" th:href="@{/config/endpoints}">探测管理</a>
+              <a class="btn btn-secondary btn-sm" th:href="@{/config/endpoints/{id}(id=${service.id})}">编辑</a>
+            </div>
+          </div>
+
+          <div class="node-body">
+            <!-- 连接健康观测 -->
+            <div th:if="${service.probe_status == null}" class="probe-summary-bar">
+              <div class="probe-meta-group">
+                <span class="badge badge-dot tone-neutral">连接观测未知</span>
+                <span>尚无能力探测记录</span>
+              </div>
+              <a class="btn btn-ghost btn-sm" th:href="@{/config/endpoints}">前往执行探测 →</a>
+            </div>
+
+            <th:block th:if="${service.probe_status != null}">
+              <div class="probe-overview-row">
+                <div class="probe-meta-group">
+                  <span class="badge badge-dot"
+                        th:classappend="${ui.tone(service.probe_status)}"
+                        th:attr="data-status=${service.probe_status}"
+                        th:text="${ui.probeStatus(service.probe_status)}">检测完成</span>
+                  <span class="badge tone-warning" th:if="${service.stale}">旧配置或超 15 分钟观测</span>
+                </div>
+
+                <div class="cap-matrix cap-4"
+                     th:with="read=${ui.probeMetric(service.can_read, service.details, 'READ')},
+                              write=${ui.probeMetric(service.can_write, service.details, 'WRITE')},
+                              verified=${ui.probeMetric(service.verified, service.details, 'SIZE_AND_READBACK_SHA256')},
+                              rename=${ui.probeMetric(service.can_rename, service.details, 'RENAME')}">
+                  <div class="cap-item" th:classappend="${read == '通过' ? 'cap-pass' : (read == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">读源能力</span>
+                    <span class="cap-val" th:text="${read}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${write == '通过' ? 'cap-pass' : (write == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">写入能力</span>
+                    <span class="cap-val" th:text="${write}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${verified == '通过' ? 'cap-pass' : (verified == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">完整性回读</span>
+                    <span class="cap-val" th:text="${verified}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${rename == '通过' ? 'cap-pass' : (rename == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">原子重命名</span>
+                    <span class="cap-val" th:text="${rename}">通过</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="probe-foot-row">
+                <details class="diag-box" th:if="${!#strings.isEmpty(service.details)}">
+                  <summary>查看最近探测诊断明细</summary>
+                  <pre class="log-pre" th:text="${service.details}"></pre>
+                </details>
+                <div class="probe-meta-side mono">
+                  <span th:text="|观测时间 ${ui.time(service.finished_at ?: service.started_at)}|"></span>
+                </div>
+              </div>
+            </th:block>
+
+            <!-- 挂载的拉取监听 -->
+            <div class="sub-table-box">
+              <div class="sub-table-head">
+                <span th:text="|关联拉取监听（${#lists.size(service.listeners)}）|">关联拉取监听</span>
+                <a th:href="@{/config/routes#pull-config}" style="font-weight: 500;">查看拉取配置</a>
+              </div>
+              <div th:if="${#lists.isEmpty(service.listeners)}" style="padding: 12px 14px; font-size: 12.5px; color: var(--text-muted);">
+                此连接暂未配置拉取监听。
+              </div>
+              <div class="table-wrap" th:unless="${#lists.isEmpty(service.listeners)}">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>监听名称</th>
+                      <th>扫描路径</th>
+                      <th>启停 / 运行状态</th>
+                      <th>最近扫描与统计</th>
+                      <th>下次计划</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr th:each="listener : ${service.listeners}">
+                      <td>
+                        <a class="cell-main" th:href="@{/config/listeners/{id}/runs(id=${listener.id})}" th:text="${listener.name}">监听</a>
+                      </td>
+                      <td><code th:text="${listener.source_path}">/in</code></td>
+                      <td>
+                        <div class="btn-group">
+                          <span class="badge badge-dot"
+                                th:classappend="${listener.enabled ? 'tone-success' : 'tone-neutral'}"
+                                th:text="${listener.enabled ? '启用' : '停用'}"></span>
+                          <span class="badge"
+                                th:classappend="${ui.tone(listener.run_status)}"
+                                th:text="${ui.listenerRunStatus(listener.run_status)}"></span>
+                        </div>
+                        <div class="cell-sub" th:if="${listener.error_type != null}" style="color: var(--danger-fg);" th:text="${listener.error_type}"></div>
+                      </td>
+                      <td class="num">
+                        <span th:if="${listener.started_at == null}" style="color: var(--text-muted);">-</span>
+                        <div th:if="${listener.started_at != null}">
+                          <div class="mono" style="font-size: 12px;" th:text="${ui.time(listener.started_at)}"></div>
+                          <div class="cell-sub" th:text="|候选 ${listener.candidate_count} · 新建 ${listener.created_count} · 复用 ${listener.reused_count}|"></div>
+                        </div>
+                      </td>
+                      <td class="mono" style="font-size: 12px; color: var(--text-secondary);">
+                        <span th:if="${listener.enabled && service.enabled}" th:text="${ui.time(listener.next_run_at)}"></span>
+                        <span th:unless="${listener.enabled && service.enabled}" style="color: var(--text-muted);">-</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+</div>
 </body>
 </html>

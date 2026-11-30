@@ -1,8 +1,9 @@
 "use strict";
 
-const panel = document.querySelector("[data-status-url]");
-if (panel) {
+for (const panel of document.querySelectorAll("[data-status-url]")) {
     const delay = Number(panel.dataset.refreshMs);
+    const selector = panel.dataset.statusSelector || "[data-task-summary]";
+    const refreshWhile = panel.dataset.refreshWhile;
     const warning = panel.querySelector("[data-refresh-warning]");
     let timer;
     let request;
@@ -13,8 +14,12 @@ if (panel) {
         request = undefined;
     }
 
+    function shouldRefresh() {
+        return !document.hidden && (!refreshWhile || panel.querySelector(refreshWhile));
+    }
+
     async function update() {
-        if (document.hidden) return;
+        if (!shouldRefresh()) return;
         const operation = new AbortController();
         request = operation;
         const deadline = setTimeout(() => operation.abort(), 10000);
@@ -22,18 +27,19 @@ if (panel) {
             const response = await fetch(panel.dataset.statusUrl, { cache: "no-store", signal: operation.signal });
             if (!response.ok) throw new Error("Status unavailable");
             const html = new DOMParser().parseFromString(await response.text(), "text/html");
-            const summary = html.querySelector("[data-task-summary]");
+            const summary = html.querySelector(selector);
             if (!summary) throw new Error("Status missing");
             if (request !== operation) return;
-            panel.querySelector("[data-task-summary]").replaceWith(document.importNode(summary, true));
             warning.hidden = true;
+            if (refreshWhile && summary.matches(refreshWhile)) return;
+            panel.querySelector(selector).replaceWith(document.importNode(summary, true));
         } catch {
             if (request === operation) warning.hidden = false;
         } finally {
             clearTimeout(deadline);
             if (request === operation) {
                 request = undefined;
-                if (!document.hidden) timer = setTimeout(update, delay);
+                if (shouldRefresh()) timer = setTimeout(update, delay);
             }
         }
     }
@@ -46,5 +52,5 @@ if (panel) {
     window.addEventListener("pageshow", event => {
         if (event.persisted && !document.hidden) update();
     });
-    if (!document.hidden) timer = setTimeout(update, delay);
+    if (shouldRefresh()) timer = setTimeout(update, delay);
 }

@@ -20,6 +20,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -61,6 +62,10 @@ class PullIT {
     private static final Path DELIVERY;
     private static final List<String> payloads = new CopyOnWriteArrayList<>();
     private static final Set<String> lostAcks = ConcurrentHashMap.newKeySet();
+    private static final List<String> asks = new CopyOnWriteArrayList<>();
+    private static final List<String> completions = new CopyOnWriteArrayList<>();
+    private static final AtomicBoolean acceptAsk = new AtomicBoolean();
+    private static final AtomicBoolean acceptComplete = new AtomicBoolean();
     private static HttpServer receiver;
     static {
         try { DELIVERY = Files.createTempDirectory("pull-it-delivery-"); }
@@ -78,6 +83,16 @@ class PullIT {
                 exchange.sendResponseHeaders(200, bytes.length);
                 try (var out = exchange.getResponseBody()) { out.write(bytes); }
             });
+            receiver.createContext("/doAsk", exchange -> {
+                asks.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(acceptAsk.get() ? 204 : 503, -1);
+                exchange.close();
+            });
+            receiver.createContext("/doComplete", exchange -> {
+                completions.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(acceptComplete.get() ? 204 : 503, -1);
+                exchange.close();
+            });
             receiver.start();
         } catch (java.io.IOException error) { throw new IllegalStateException(error); }
         return receiver.getAddress().getPort();
@@ -86,18 +101,20 @@ class PullIT {
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
-        p.add("platform.endpoints.master-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
         p.add("platform.endpoints.local-roots.delivery", () -> DELIVERY.toString());
-        p.add("platform.transfers.callers.pull.token", () -> "pull-test-token");
         p.add("platform.transfers.callers.pull.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
-        p.add("platform.transfers.callers.other.token", () -> "other-test-token");
         p.add("platform.transfers.callers.other.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
+        for (String caller : List.of("pull", "other")) {
+            p.add("platform.transfers.callers." + caller + ".xml-feedback-url", () -> "http://127.0.0.1:" + receiverPort() + "/doAsk");
+            p.add("platform.transfers.callers." + caller + ".xml-completion-url", () -> "http://127.0.0.1:" + receiverPort() + "/doComplete");
+        }
         p.add("platform.pulls.listeners.workers", () -> "2");
     }
     @Autowired EndpointService endpoints;
     @Autowired EndpointRevisionRepository revisions;
     @Autowired EndpointSettings endpointSettings;
     @org.springframework.boot.test.mock.mockito.SpyBean RemoteFileClientFactory clients;
+    @org.springframework.boot.test.mock.mockito.SpyBean PullSchedulerCallbacks pullCallbacks;
     @Autowired PullSettings pullSettings;
     @Autowired TransferSettings transferSettings;
     @Autowired PullProcessor pulls;
@@ -116,9 +133,322 @@ class PullIT {
     @Autowired MockMvc mvc;
     @TempDir Path remoteRoot;
 
+    @BeforeEach void useLegacyTaskSnapshotsInReceiptTests() {
+        doAnswer(call -> call.getArgument(0)).when(pullCallbacks).snapshot(any());
+    }
+
     @AfterEach void stopListeners() {
         db.update("UPDATE pull_listener SET enabled=false,manual_pending=false");
         clock.time.set(null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void xmlPullWaitsForCenterAndCompletesWithTheSameTaskId(boolean changeSource) throws Exception {
+        doCallRealMethod().when(pullCallbacks).snapshot(any());
+        clock.time.set(Instant.now());
+        acceptAsk.set(false);
+        acceptComplete.set(false);
+        Path inbox = Files.createDirectories(remoteRoot.resolve("inbox"));
+        Path file = Files.writeString(inbox.resolve("a&b.bin"), "sample bytes");
+        try (var ftp = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.READ_ONLY)) {
+            String source = source(ftp, EndpointRevision.Protocol.FTP, "FILE", changeSource ? "inbox/a&b.bin" : "inbox");
+            configured(source).setTaskType("PULL-TEST");
+            String id;
+            String external;
+            if (changeSource) {
+                external = UUID.randomUUID().toString();
+                id = accept(source, external);
+            } else {
+                configured(source).setScanDepth(1);
+                configured(source).setMinimumObservationSeconds(0);
+                String listener = listener(source, 30, "IMPORT_EXISTING");
+                assertThat(manualScan(listener).get("created_count")).isEqualTo(1);
+                id = listenerTasks(listener).get(0);
+                external = id;
+            }
+            runXmlTask(id);
+            assertThat(state(id)).isEqualTo("WAITING_FEEDBACK");
+            String transfer = transferId(id);
+            Path delivery = DELIVERY.resolve("pending").resolve(transfer);
+            assertThat(delivery).doesNotExist();
+            assertThat(((Number) store.progress(id).get("downloaded_bytes")).longValue()).isZero();
+            await(() -> { dispatch(); return "RETRY_WAIT".equals(xmlNotice(id, "PRECHECK")); });
+            assertThat(asks.stream().filter(p -> p.contains(external))).hasSize(1);
+            assertThat(state(id)).isEqualTo("WAITING_FEEDBACK");
+            assertThat(delivery).doesNotExist();
+            assertThat(((Number) store.progress(id).get("downloaded_bytes")).longValue()).isZero();
+
+            if (changeSource) Files.writeString(file, "modified after precheck");
+            acceptAsk.set(true);
+            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='PRECHECK'", id);
+            await(() -> { dispatch(); return "QUEUED".equals(state(id)); });
+            assertThat(asks.stream().filter(p -> p.contains(external)).distinct()).singleElement().asString()
+                    .contains("<taskId>" + external + "</taskId>", "<type>PULL-TEST</type>", "<result>0</result>",
+                            "<pullInfo><fileList><file><path>inbox/a&amp;b.bin</path><sizeBytes>12</sizeBytes></file></fileList></pullInfo>");
+            assertThat(asks.stream().filter(p -> p.contains(external))).hasSize(2);
+
+            runXmlTask(id);
+            assertThat(state(id)).isEqualTo(changeSource ? "FAILED" : "SUCCEEDED");
+            if (changeSource) {
+                assertThat(delivery).doesNotExist();
+                assertThat(transferId(id)).isEqualTo(transfer);
+            } else {
+                assertThat(delivery.resolve("a&b.bin")).hasContent("sample bytes");
+            }
+            await(() -> { dispatch(); return "RETRY_WAIT".equals(xmlNotice(id, "COMPLETE")); });
+            assertThat(taskDb.claimTask(id, UUID.randomUUID().toString())).isZero();
+            acceptComplete.set(true);
+            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='COMPLETE'", id);
+            await(() -> { dispatch(); return "ACKED".equals(xmlNotice(id, "COMPLETE")); });
+            assertThat(completions.stream().filter(p -> p.contains(external))).hasSize(2);
+            assertThat(completions.stream().filter(p -> p.contains(external)).distinct()).singleElement().asString()
+                    .contains("<taskId>" + external + "</taskId>", "<type>PULL-TEST</type>", "<productId>" + transfer + "</productId>",
+                            changeSource ? "<reason>SOURCE_CHANGED</reason>" : "/pending/" + transfer + "/");
+            assertThat(db.queryForList("SELECT stage FROM transfer_notification WHERE task_id=? ORDER BY created_at", String.class, id))
+                    .containsExactly("PRECHECK", "COMPLETE");
+            assertThat(payloads).noneMatch(p -> p.contains(external));
+        }
+    }
+
+    private String xmlNotice(String task, String stage) {
+        return db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage=?", String.class, task, stage);
+    }
+
+    private void runXmlTask(String task) {
+        String claim = UUID.randomUUID().toString();
+        assertThat(taskDb.claimTask(task, claim)).isEqualTo(1);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(worker, "process", task, claim, pulls);
+    }
+
+    @Test void unifiedPullRowsShareCenterAndKeepIndependentDeliveryAndHistory() throws Exception {
+        doCallRealMethod().when(pullCallbacks).snapshot(any());
+        clock.time.set(Instant.now());
+        acceptAsk.set(true);
+        acceptComplete.set(true);
+        Files.writeString(Files.createDirectories(remoteRoot.resolve("north")).resolve("north.bin"), "north content");
+        Files.writeString(Files.createDirectories(remoteRoot.resolve("south")).resolve("south.bin"), "south content");
+        Path northDelivery = Files.createDirectories(DELIVERY.resolve("unified-north"));
+        Path southDelivery = Files.createDirectories(DELIVERY.resolve("unified-south"));
+        endpointSettings.getLocalRoots().put("unified-north", northDelivery.toString());
+        endpointSettings.getLocalRoots().put("unified-south", southDelivery.toString());
+        String url = "/config/routes/pull";
+        try (var ftp = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.READ_ONLY)) {
+            var connection = ftp.form(EndpointRevision.Protocol.FTP);
+            connection.readRoot = null;
+            connection.readTestFile = null;
+            String endpoint = endpoints.save(null, connection);
+            var page = mvc.perform(get(url + "/new")).andExpect(status().isOk()).andReturn();
+            assertThat(page.getResponse().getContentAsString(StandardCharsets.UTF_8)).doesNotContain("接收方", "name=\"recipientId\"");
+            var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
+            String csrf = (String) session.getAttribute("endpointCsrf");
+            mvc.perform(get("/config/routes/center/edit").param("caller", "pull")).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString("action=\"/config/routes/center\"")));
+            mvc.perform(post("/config/routes/center").session(session).param("_csrf", csrf).param("caller", "pull")
+                    .param("callbackVersion", "0").param("feedbackPath", "http://127.0.0.1:" + receiverPort() + "/doAsk")
+                    .param("completionPath", "http://127.0.0.1:" + receiverPort() + "/doComplete"))
+                    .andExpect(redirectedUrl("/config/routes#callbacks"));
+            for (String region : List.of("north", "south")) {
+                mvc.perform(post(url).session(session).param("_csrf", csrf).param("name", "unified-" + region)
+                        .param("endpointId", endpoint).param("sourcePath", "/" + region).param("targetRef", "unified-" + region)
+                        .param("accessBase", "https://business.example/" + region).param("mode", "IMPORT_EXISTING")
+                        .param("scanDepth", "1").param("stableObservations", "1").param("minimumObservationSeconds", "0"))
+                        .andExpect(redirectedUrl("/config/routes#pull-config"));
+            }
+            String north = db.queryForObject("SELECT id FROM pull_listener WHERE name='unified-north'", String.class);
+            String south = db.queryForObject("SELECT id FROM pull_listener WHERE name='unified-south'", String.class);
+            assertThat(listeners.form(north)).containsEntry("period_seconds", 30).containsEntry("enabled", false);
+            mvc.perform(get(url + "/" + north + "/edit")).andExpect(status().isOk());
+            mvc.perform(post(url + "/" + north).session(session).param("_csrf", csrf).param("name", "unified-north")
+                    .param("endpointId", endpoint).param("editVersion", "1").param("sourcePath", "/north").param("targetRef", "unified-north")
+                    .param("accessBase", "https://business.example/north").param("period", "45").param("mode", "IMPORT_EXISTING")
+                    .param("scanDepth", "1").param("stableObservations", "1").param("minimumObservationSeconds", "0"))
+                    .andExpect(redirectedUrl("/config/routes#pull-config"));
+            assertThat(listeners.form(south)).containsEntry("period_seconds", 30).containsEntry("enabled", false);
+            var routePage = mvc.perform(get("/config/routes")).andExpect(status().isOk()).andReturn();
+            assertThat(routePage.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                    .contains("/north", "/south", northDelivery.toRealPath().toString(), southDelivery.toRealPath().toString(),
+                            "45 秒", "手动扫描", "运行记录")
+                    .doesNotContain("管理拉取监听", "接收方");
+            for (var entry : Map.of("north", north, "south", south).entrySet()) {
+                String region = entry.getKey(), listener = entry.getValue();
+                assertThat(manualScan(listener).get("created_count")).isEqualTo(1);
+                String task = listenerTasks(listener).get(0);
+                runXmlTask(task);
+                await(() -> { dispatch(); return "QUEUED".equals(state(task)); });
+                runXmlTask(task);
+                assertThat(state(task)).isEqualTo("SUCCEEDED");
+                String transfer = transferId(task);
+                Path target = region.equals("north") ? northDelivery : southDelivery;
+                assertThat(target.resolve("pending").resolve(transfer).resolve(region + ".bin")).hasContent(region + " content");
+                await(() -> { dispatch(); return "ACKED".equals(xmlNotice(task, "COMPLETE")); });
+                assertThat(completions.stream().filter(p -> p.contains(task))).singleElement().asString()
+                        .contains("https://business.example/" + region + "/pending/" + transfer + "/");
+            }
+            var started = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            doAnswer(call -> {
+                EndpointRevision revision = call.getArgument(0);
+                if (endpoint.equals(revision.endpointId) && "/north".equals(revision.readRoot)) {
+                    started.countDown();
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new java.io.IOException("TEST_SCAN_NOT_RELEASED");
+                }
+                return call.callRealMethod();
+            }).when(clients).connect(any(EndpointRevision.class));
+            Files.writeString(remoteRoot.resolve("north/new.bin"), "not published after deletion");
+            int previousRuns = runCount(north);
+            listeners.manual(north);
+            pollListeners();
+            try {
+                assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+                mvc.perform(post(url + "/" + north + "/archive").session(session).param("_csrf", csrf).param("editVersion", "2"))
+                        .andExpect(redirectedUrl("/config/routes#pull-config"));
+            } finally { release.countDown(); }
+            await(() -> "FAILED".equals(latest(north).get("status")));
+            assertThat(latest(north)).containsEntry("error_type", "SCAN_SUPERSEDED");
+            mvc.perform(post("/config/listeners/" + north + "/run").session(session).param("_csrf", csrf)).andExpect(status().isNotFound());
+            assertThat(manualScan(south).get("reused_count")).isEqualTo(1);
+            assertThat(runCount(north)).isEqualTo(previousRuns + 1);
+            assertThat(listenerTasks(north)).isEmpty();
+            assertThat(listeners.form(north)).containsEntry("archived", true).containsEntry("manual_pending", false);
+            mvc.perform(get("/config/listeners/" + north + "/runs")).andExpect(status().isOk());
+        } finally {
+            db.update("DELETE FROM center_callback WHERE caller_id='pull'");
+            db.update("DELETE FROM push_callback WHERE caller_id='pull'");
+        }
+    }
+
+    @Test void webListenerCanRecursivelyScanOnlyItsReadRootAndDefaultsToThirtySeconds() throws Exception {
+        clock.time.set(Instant.now());
+        Path data = Files.createDirectories(remoteRoot.resolve("data"));
+        Path nested = Files.createDirectories(data.resolve("nested/deeper"));
+        Files.writeString(data.resolve("top.bin"), "top file");
+        Files.writeString(nested.resolve("deep.bin"), "nested file");
+        Files.writeString(nested.resolve("ignore.txt"), "other extension");
+        Files.writeString(remoteRoot.resolve("outside.bin"), "outside the configured read root");
+        try (var ftp = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTPS, ProtocolServers.Mode.READ_ONLY)) {
+            var connection = ftp.form(EndpointRevision.Protocol.FTPS);
+            connection.readRoot = "/data";
+            connection.readTestFile = "top.bin";
+            connection.localTargetRef = "delivery";
+            String endpoint = endpoints.save(null, connection);
+            transferSettings.getCallers().get("pull").getEndpointIds().add(endpoint);
+            String source = "root-" + UUID.randomUUID();
+            var page = mvc.perform(get("/config/routes/pull-sources/new")).andExpect(status().isOk()).andReturn();
+            var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
+            String csrf = (String) session.getAttribute("endpointCsrf");
+            mvc.perform(post("/config/routes/pull-sources").session(session).param("_csrf", csrf)
+                    .param("sourceId", source).param("endpointId", endpoint).param("recipientId", "pull").param("callerIds", "pull")
+                    .param("sourcePath", "/").param("accessBase", "https://business.example/data").param("scanDepth", "-1")
+                    .param("filePattern", "*.bin").param("stableObservations", "1").param("minimumObservationSeconds", "0"))
+                    .andExpect(redirectedUrl("/config/routes#pull-config"));
+            mvc.perform(get("/config/routes")).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString("<code>PULL</code>")));
+            mvc.perform(get("/config/listeners/new").param("sourceId", source)).andExpect(status().isOk())
+                    .andExpect(model().attribute("defaultPeriod", "30")).andExpect(model().attribute("selectedPath", "/"));
+            mvc.perform(post("/config/listeners").session(session).param("_csrf", csrf).param("name", source)
+                    .param("sourceId", source).param("sourcePath", "/").param("mode", "IMPORT_EXISTING"))
+                    .andExpect(redirectedUrl("/config/routes#pull-config"));
+            String listener = db.queryForObject("SELECT id FROM pull_listener WHERE name=?", String.class, source);
+            assertThat(listeners.form(listener).get("period_seconds")).isEqualTo(30);
+            assertThat(manualScan(listener).get("created_count")).isEqualTo(2);
+            String task = listenerTasks(listener).get(0);
+            runOnce(task, pulls);
+            assertThat(state(task)).isEqualTo("WAITING_ACCEPTANCE");
+            var deliveries = tasks.get("pull", task).deliveries;
+            assertThat(deliveries).extracting(unit -> unit.get("source_path"))
+                    .containsExactlyInAnyOrder("/data/top.bin", "/data/nested/deeper/deep.bin");
+            for (var delivery : deliveries) pulls.confirm("pull", receipt((String) delivery.get("transfer_id"), "ACCEPTED"));
+            assertThat(state(task)).isEqualTo("SUCCEEDED");
+            String narrowed = listenerRequest(listener, endpoint, "nested/deeper/deep.bin");
+            runOnce(narrowed, pulls);
+            assertThat(state(narrowed)).isEqualTo("SUCCEEDED");
+            assertThat(tasks.get("pull", narrowed).deliveries).extracting(unit -> unit.get("source_path"))
+                    .containsExactly("/data/nested/deeper/deep.bin");
+            assertThatThrownBy(() -> listenerRequest(listener, endpoint, "../outside.bin"))
+                    .hasMessageContaining("LISTENER_SCOPE_MISMATCH");
+        }
+    }
+
+    @Test void webSourceIsImmediatelyUsableAndEditsRefreshListenerRules() throws Exception {
+        clock.time.set(Instant.now());
+        Path incoming = Files.createDirectories(remoteRoot.resolve("incoming"));
+        Files.writeString(incoming.resolve("a.bin"), "first delivery");
+        Files.writeString(incoming.resolve("a.txt"), "after the rule edit");
+        try (ProtocolServers ftp = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
+            var connection = ftp.form(EndpointRevision.Protocol.FTP);
+            connection.localTargetRef = "delivery";
+            String endpoint = endpoints.save(null, connection);
+            transferSettings.getCallers().get("pull").getEndpointIds().add(endpoint);
+            String id = "web-" + UUID.randomUUID();
+            String route = "/config/routes/pull-sources";
+            var page = mvc.perform(get(route + "/new").param("listener", "true")).andExpect(status().isOk()).andReturn();
+            var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
+            String csrf = (String) session.getAttribute("endpointCsrf");
+
+            mvc.perform(post(route)).andExpect(status().isForbidden());
+            mvc.perform(post(route).session(session).param("_csrf", csrf).param("sourceId", id)
+                    .param("endpointId", endpoint).param("recipientId", "other").param("sourcePath", "incoming")
+                    .param("accessBase", "https://business.example/data"))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(post(route).session(session).param("_csrf", csrf).param("sourceId", id).param("listener", "true")
+                    .param("endpointId", endpoint).param("recipientId", "pull").param("callerIds", "pull")
+                    .param("sourcePath", "incoming").param("accessBase", "https://business.example/data")
+                    .param("filePattern", "*.bin").param("scanDepth", "1")
+                    .param("stableObservations", "1").param("minimumObservationSeconds", "0"))
+                    .andExpect(redirectedUrl("/config/listeners/new?sourceId=" + id));
+            assertThat(pullSettings.getSources()).doesNotContainKey(id);
+            mvc.perform(get("/config/listeners/new").param("sourceId", id)).andExpect(status().isOk())
+                    .andExpect(model().attribute("selectedSource", id)).andExpect(model().attribute("selectedPath", "incoming"));
+            mvc.perform(get(route + "/" + id + "/edit")).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString("href=\"/config/routes#pull-config\"")));
+            mvc.perform(get("/config/routes")).andExpect(content().string(org.hamcrest.Matchers.containsString("/config/routes/pull/new?legacySource=" + id)));
+
+            mvc.perform(post("/config/listeners").session(session).param("_csrf", csrf).param("sourceId", id)
+                    .param("name", id).param("sourcePath", "incoming").param("mode", "IMPORT_EXISTING"))
+                    .andExpect(redirectedUrl("/config/routes#pull-config"));
+            String listener = db.queryForObject("SELECT id FROM pull_listener WHERE name=?", String.class, id);
+            assertThat(manualScan(listener).get("created_count")).isEqualTo(1);
+            String firstTask = listenerTasks(listener).get(0);
+            runOnce(firstTask, pulls);
+            assertThat(state(firstTask)).isEqualTo("WAITING_ACCEPTANCE");
+
+            mvc.perform(post(route + "/" + id).session(session).param("_csrf", csrf).param("editVersion", "1")
+                    .param("endpointId", endpoint).param("recipientId", "pull").param("callerIds", "pull")
+                    .param("sourcePath", "incoming").param("accessBase", "https://business.example/data")
+                    .param("filePattern", "*.txt").param("scanDepth", "1").param("taskType", "PULL-WEATHER")
+                    .param("stableObservations", "1").param("minimumObservationSeconds", "0"))
+                    .andExpect(redirectedUrl("/config/routes#pull-config"));
+            mvc.perform(get("/config/routes")).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString("<code>PULL-WEATHER</code>")));
+            assertThat(listeners.form(listener).get("revision")).isEqualTo(2);
+            assertThat(db.queryForObject("SELECT cast(pull_config AS json)->>'filePattern' FROM transfer_task WHERE id=?",
+                    String.class, firstTask)).isEqualTo("*.bin");
+            pulls.confirm("pull", receipt(transferId(firstTask), "ACCEPTED"));
+            assertThat(state(firstTask)).isEqualTo("SUCCEEDED");
+            assertThat(manualScan(listener).get("created_count")).isEqualTo(1);
+            assertThat(db.queryForList("SELECT u.source_path FROM pull_task_unit u JOIN transfer_task t ON t.id=u.task_id "
+                    + "WHERE t.listener_id=? ORDER BY u.source_path", String.class, listener))
+                    .containsExactly("/incoming/a.bin", "/incoming/a.txt");
+            String editedTask = listenerTasks(listener).stream().filter(task -> !task.equals(firstTask)).findFirst().orElseThrow();
+            runOnce(editedTask, pulls);
+            String editedDelivery = transferId(editedTask);
+            pulls.confirm("pull", receipt(editedDelivery, "ACCEPTED"));
+
+            mvc.perform(post(route + "/" + id).session(session).param("_csrf", csrf).param("editVersion", "2")
+                    .param("endpointId", endpoint).param("recipientId", "pull").param("sourcePath", "incoming/narrow")
+                    .param("accessBase", "https://business.example/data"))
+                    .andExpect(status().isConflict());
+            assertThat(listeners.sourceForm(id).get("edit_version")).isEqualTo(2);
+            var request = json.createObjectNode().put("taskId", UUID.randomUUID().toString()).put("direction", "PULL")
+                    .put("endpointId", endpoint).put("sourceId", id).put("sourcePath", "incoming").put("targetPath", "delivery");
+            var accepted = mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "pull")
+                    .contentType("application/json").content(request.toString())).andExpect(status().isAccepted()).andReturn();
+            String apiTask = json.readTree(accepted.getResponse().getContentAsString()).path("taskRecordId").asText();
+            runOnce(apiTask, pulls);
+            assertThat(transferId(apiTask)).isEqualTo(editedDelivery);
+            assertThat(state(apiTask)).isEqualTo("SUCCEEDED");
+        }
     }
 
     @Test void listenersKeepProtocolTargetsIndependentAndCoalesceDueScans() throws Exception {
@@ -159,7 +489,6 @@ class PullIT {
             }).when(clients).connect(any());
             try {
                 listeners.manual(north); // Ensure the first FTP target holds its endpoint's scan slot.
-                clock.advance(1);
                 db.update("UPDATE pull_listener SET next_run_at=? WHERE id=?", java.sql.Timestamp.from(clock.instant().minusSeconds(2)), north);
                 db.update("UPDATE pull_listener SET next_run_at=? WHERE id=?", java.sql.Timestamp.from(clock.instant().minusSeconds(1)), ssh);
                 pollListeners();
@@ -333,7 +662,7 @@ class PullIT {
             assertThat(tasks.get("pull", apiTask).listenerId).isEqualTo(primary);
             assertThatThrownBy(() -> listenerRequest(primary, endpoint, "incoming-sibling/a.bin")).hasMessageContaining("LISTENER_SCOPE_MISMATCH");
             assertThatThrownBy(() -> listenerRequest(primary, endpoint, "incoming/a.txt")).hasMessageContaining("LISTENER_SCOPE_MISMATCH");
-            mvc.perform(post("/api/transfers/tasks").header("Authorization", "Bearer other-test-token").contentType("application/json")
+            mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "other").contentType("application/json")
                     .content(listenerJson(primary, endpoint, null).toString())).andExpect(status().isForbidden());
 
             AtomicInteger reads = new AtomicInteger();
@@ -385,8 +714,8 @@ class PullIT {
             assertThat(count("pull_transfer", "endpoint_id", endpoint)).isEqualTo(2);
             assertThat(reads).hasValue(2);
 
-            var page = mvc.perform(get("/config/listeners")).andExpect(status().isOk()).andReturn();
-            assertThat(page.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8)).contains("拉取监听", "运行记录");
+            var page = mvc.perform(get("/config/routes")).andExpect(status().isOk()).andReturn();
+            assertThat(page.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8)).contains("FTP 监听目录", "运行记录");
             mvc.perform(get("/config/listeners/new")).andExpect(status().isOk());
             mvc.perform(get("/config/listeners/" + primary)).andExpect(status().isOk());
             mvc.perform(get("/config/listeners/" + primary + "/runs")).andExpect(status().isOk());
@@ -395,7 +724,7 @@ class PullIT {
             var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
             String csrf = (String) session.getAttribute(com.siwei.web.EndpointCsrfFilter.TOKEN);
             mvc.perform(post("/config/listeners/" + primary + "/toggle").session(session).param("_csrf", csrf)
-                    .param("editVersion", "1")).andExpect(redirectedUrl("/config/listeners"));
+                    .param("editVersion", "1")).andExpect(redirectedUrl("/config/routes#pull-config"));
             mvc.perform(post("/config/listeners/" + primary + "/run").session(session).param("_csrf", csrf))
                     .andExpect(redirectedUrl("/config/listeners/" + primary + "/runs"));
             assertThat(listeners.form(primary)).containsEntry("enabled", false).containsEntry("manual_pending", true);
@@ -515,7 +844,7 @@ class PullIT {
             JsonNode notice = notice(id);
             assertThat(notice.path("validationLevel").asText()).isEqualTo("BASIC");
             assertThat(notice.path("dataLocation").asText()).startsWith("https://business.example/data/pending/");
-            mvc.perform(post("/api/sharing/pull/confirmations").header("Authorization", "Bearer pull-test-token")
+            mvc.perform(post("/api/sharing/pull/confirmations").header("X-Caller-Id", "pull")
                     .contentType("application/json").content(receipt(id, "ACCEPTED").toString())).andExpect(status().isOk());
             assertThat(state(task)).isEqualTo("SUCCEEDED");
             assertThat(Files.exists(pending(id))).isTrue();
@@ -737,12 +1066,14 @@ class PullIT {
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
             String source = source(server, protocol, "FILE", "sample.bin");
             String task = accept(source); runOnce(task, pulls); String id = transferId(task);
-            mvc.perform(post("/api/sharing/pull/confirmations").header("Authorization", "Bearer other-test-token")
+            mvc.perform(post("/api/sharing/pull/confirmations").header("X-Caller-Id", "other")
                     .contentType("application/json").content(receipt(id, "ACCEPTED").toString())).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("RECIPIENT_FORBIDDEN"));
-            mvc.perform(post("/api/sharing/pull/confirmations").contentType("application/json").content(receipt(id, "ACCEPTED").toString())).andExpect(status().isUnauthorized());
+            mvc.perform(post("/api/sharing/pull/confirmations").contentType("application/json").content(receipt(id, "ACCEPTED").toString()))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_REQUIRED"));
             ObjectNode wrongVersion = receipt(id, "ACCEPTED").put("sourceVersion", "wrong");
             assertConflict(() -> pulls.confirm("pull", wrongVersion));
-            pulls.confirm("pull", receipt(id, "ACCEPTED"));
+            mvc.perform(post("/api/sharing/pull/confirmations").header("X-Caller-Id", "pull")
+                    .contentType("application/json").content(receipt(id, "ACCEPTED").toString())).andExpect(status().isOk());
             ObjectNode rejected = receipt(id, "REJECTED").put("reason", "bad quality").put("category", "SOURCE_QUALITY");
             assertConflict(() -> pulls.confirm("pull", rejected));
             assertThat(state(task)).isEqualTo("SUCCEEDED");

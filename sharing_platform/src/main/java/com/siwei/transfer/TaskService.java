@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.node.*;
 import com.siwei.endpoint.*;
 import com.siwei.protocol.ControlledPaths;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -17,6 +19,7 @@ import org.w3c.dom.*;
 @Service
 public class TaskService {
     private static final Set<String> FIELDS = Set.of("taskId", "direction", "endpointId", "sourceId", "sourceCode", "sourceRoot", "sourcePath", "targetPath", "products", "fileCount", "listenerId");
+    private static final DateTimeFormatter XML_DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
     private final ObjectMapper json;
     private final TransferJpa db;
     private final TransferTaskRepository taskRecords;
@@ -31,30 +34,65 @@ public class TaskService {
     private final PullSettings pulls;
     private final PullStore pullStore;
     private final PullListenerService listeners;
+    private final PushRouteService pushRoutes;
+    private final PushCallbackService pushCallbacks;
+    private final PullSchedulerCallbacks pullCallbacks;
 
     public TaskService(ObjectMapper json, TransferJpa db, TransferTaskRepository taskRecords,
                        TransferProductRepository productRecords, TransferNotificationRepository notificationRecords,
                        org.springframework.transaction.PlatformTransactionManager transactionManager,
                        TransferSettings settings, EndpointRepository endpoints, EndpointRevisionRepository revisions,
                        EndpointSettings endpointSettings,
-                       List<TaskProcessor> processors, PullSettings pulls, PullStore pullStore, PullListenerService listeners) {
+                       List<TaskProcessor> processors, PullSettings pulls, PullStore pullStore, PullListenerService listeners,
+                       PushRouteService pushRoutes, PushCallbackService pushCallbacks, PullSchedulerCallbacks pullCallbacks) {
         this.json = json; this.db = db; this.taskRecords = taskRecords; this.productRecords = productRecords;
         this.notificationRecords = notificationRecords; this.tx = new TransactionTemplate(transactionManager);
         this.settings = settings; this.endpoints = endpoints; this.revisions = revisions;
         this.endpointSettings = endpointSettings; this.processors = processors;
         this.pulls = pulls; this.pullStore = pullStore;
         this.listeners = listeners;
+        this.pushRoutes = pushRoutes;
+        this.pushCallbacks = pushCallbacks;
+        this.pullCallbacks = pullCallbacks;
     }
 
-    public String authenticate(String authorization) {
-        if (authorization == null || !authorization.startsWith("Bearer ")) throw error(HttpStatus.UNAUTHORIZED, "AUTH_REQUIRED");
-        byte[] actual = authorization.substring(7).getBytes(StandardCharsets.UTF_8);
-        for (Map.Entry<String, TransferSettings.Caller> entry : settings.getCallers().entrySet()) {
-            String expected = entry.getValue().getToken();
-            if (expected != null && !expected.isBlank() && MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), actual))
-                return entry.getKey();
+    public String resolveCaller(String callerId) {
+        var callers = settings.getCallers();
+        if (callers.isEmpty()) throw error(HttpStatus.SERVICE_UNAVAILABLE, "CALLER_NOT_CONFIGURED");
+        if (callerId == null || callerId.isBlank()) {
+            if (callers.size() == 1) return callers.keySet().iterator().next();
+            throw error(HttpStatus.BAD_REQUEST, "CALLER_REQUIRED");
         }
-        throw error(HttpStatus.UNAUTHORIZED, "AUTH_REQUIRED");
+        if (!callers.containsKey(callerId)) throw error(HttpStatus.BAD_REQUEST, "CALLER_NOT_CONFIGURED");
+        return callerId;
+    }
+
+    public List<Map<String, String>> pushEndpoints(String caller, String sourceCode) {
+        var config = settings.getCallers().get(caller);
+        var ids = config.getEndpointIds();
+        var route = pushRoutes.find(caller, sourceCode);
+        boolean routeScoped = absolutePushRoute(route);
+        if (ids.isEmpty()) return List.of();
+        if (route != null) {
+            String endpointId = route.getEndpointId();
+            if (!route.isEnabled() || endpointId == null || !ids.contains(endpointId)
+                    || route.getTargetRoot() == null || route.getVersion() == null || route.getVersion().isBlank()) return List.of();
+            try {
+                if (routeScoped) ControlledPaths.remoteRoot(route.getTargetRoot());
+                else ControlledPaths.relative(route.getTargetRoot());
+            } catch (IllegalArgumentException error) { return List.of(); }
+            ids = Set.of(endpointId);
+        }
+        var options = new ArrayList<Map<String, String>>();
+        for (var revision : revisions.findCurrentPushCandidates(ids, routeScoped)) {
+            if (revision.needsPasswordReentry()) continue;
+            String sourceRoot = route == null ? revision.localSourceRef : route.getSourceRoot();
+            if (sourceRoot != null && endpointSettings.getLocalRoots().containsKey(sourceRoot)) {
+                options.add(Map.of("endpointId", revision.endpointId, "name", revision.name,
+                        "protocol", revision.protocol.name(), "sourceRoot", sourceRoot));
+            }
+        }
+        return options;
     }
 
     public ObjectNode parseJson(String raw) {
@@ -71,29 +109,33 @@ public class TaskService {
         try {
             Element root = LegacyXml.parse(raw);
             if (xmlTooComplex(root, 1, new int[] {0})) throw invalid();
-            if (!root.getTagName().equals("taskNotice")) throw invalid();
-            onlyChildren(root, Set.of("taskId", "type", "sourceRoot", "targetPath", "fileCount", "ProductList"));
+            if (!root.getTagName().equals("root")) throw invalid();
+            onlyChildren(root, Set.of("taskId", "type", "fileCount", "satellite", "orbitId", "sensorId", "createTime", "rtaskId", "productList"));
             ObjectNode node = json.createObjectNode();
             node.put("taskId", child(root, "taskId")); node.put("direction", "PUSH");
-            node.put("type", child(root, "type")); node.put("sourceRoot", child(root, "sourceRoot"));
-            node.put("targetPath", child(root, "targetPath"));
+            node.put("type", child(root, "type"));
+            ObjectNode metadata = node.putObject("xmlMetadata");
+            String createTime = child(root, "createTime");
+            LocalDateTime.parse(createTime, XML_DATE);
+            metadata.put("createTime", createTime);
+            for (String field : List.of("satellite", "orbitId", "sensorId", "rtaskId"))
+                metadata.put(field, optionalChild(root, field));
             ArrayNode products = node.putArray("products");
-            NodeList lists = root.getElementsByTagName("ProductList");
-            if (lists.getLength() != 1 || lists.item(0).getParentNode() != root) throw invalid();
-            NodeList children = lists.item(0).getChildNodes();
+            NodeList children = element(root, "productList", true).getChildNodes();
             for (int i = 0; i < children.getLength(); i++) if (children.item(i) instanceof Element) {
                 Element product = (Element) children.item(i);
                 if (!product.getTagName().equals("product")) throw invalid();
                 onlyChildren(product, Set.of("productId", "productPath", "productName"));
                 ObjectNode item = products.addObject();
                 String productId = child(product, "productId");
-                if (productId.length() != 32) throw invalid();
+                if (productId.length() != 32 && !productId.matches("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"))
+                    throw invalid();
                 item.put("productId", productId);
                 item.put("productPath", child(product, "productPath"));
-                String name = child(product, "productName");
-                if (!name.isBlank()) item.put("productName", name);
+                item.put("productName", child(product, "productName"));
             }
-            if (!Integer.toString(products.size()).equals(child(root, "fileCount"))) throw invalid();
+            String count = child(root, "fileCount");
+            if (!count.matches("[0-9]+") || Integer.parseInt(count) != products.size() || products.isEmpty()) throw invalid();
             return node;
         } catch (ResponseStatusException e) { throw e; }
         catch (Exception e) { throw invalid(); }
@@ -106,10 +148,24 @@ public class TaskService {
         return false;
     }
 
+    private static Element element(Element parent, String name, boolean required) {
+        for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling())
+            if (node instanceof Element && name.equals(node.getNodeName())) return (Element) node;
+        if (required) throw invalid();
+        return null;
+    }
+
+    private static String optionalChild(Element parent, String name) {
+        Element value = element(parent, name, false);
+        if (value == null) return "";
+        onlyChildren(value, Set.of());
+        return value.getTextContent().trim();
+    }
+
     private static String child(Element parent, String name) {
-        NodeList matches = parent.getElementsByTagName(name);
-        if (matches.getLength() != 1 || matches.item(0).getParentNode() != parent) throw invalid();
-        return matches.item(0).getTextContent().trim();
+        String value = optionalChild(parent, name);
+        if (value.isBlank()) throw invalid();
+        return value;
     }
 
     private static void onlyChildren(Element parent, Set<String> allowed) {
@@ -123,71 +179,103 @@ public class TaskService {
 
     public Accepted accept(String caller, ObjectNode input, String raw, String entry) {
         limit(raw);
+        boolean xml = entry.equals("XML");
         TransferSettings.Caller config = settings.getCallers().get(caller);
         String taskId = required(input, "taskId", 100);
-        if (!taskId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw invalid();
+        if (!xml && !taskId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw invalid();
         String direction = required(input, "direction", 4);
         if (!direction.equals("PUSH") && !direction.equals("PULL")) throw invalid();
         if (input.has("listenerId") && (!direction.equals("PULL") || !input.path("listenerId").isTextual())) throw invalid();
         for (Iterator<String> fields = input.fieldNames(); fields.hasNext();) {
             String field = fields.next();
-            if (!FIELDS.contains(field) && !(entry.equals("XML") && field.equals("type"))) throw invalid();
+            if (!FIELDS.contains(field) && !(xml && Set.of("type", "xmlMetadata").contains(field))) throw invalid();
         }
         Task previous = findByExternal(caller, taskId);
         String type = input.hasNonNull("type") ? required(input, "type", 100)
                 : input.hasNonNull("sourceCode") ? required(input, "sourceCode", 100) : null;
-        TransferSettings.Route route = type == null ? null : config.getRoutes().get(type);
-        String endpointId = entry.equals("XML")
-                ? previous == null ? route == null ? config.getXmlRoutes().get(required(input, "type", 100)) : route.getEndpointId() : previous.endpointId
+        TransferSettings.Route route = direction.equals("PUSH") ? pushRoutes.find(caller, type) : null;
+        String endpointId = xml
+                ? previous == null ? route == null ? null : route.getEndpointId() : previous.endpointId
                 : required(input, "endpointId", 36);
         if (endpointId == null) throw error(HttpStatus.BAD_REQUEST, "ROUTE_NOT_CONFIGURED");
-        String canonical = canonical(input, endpointId);
+        ObjectNode request = input;
+        if (xml) {
+            request = input.deepCopy();
+            if (previous != null) {
+                JsonNode original;
+                try { original = json.readTree(previous.canonicalRequest); }
+                catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw new IllegalStateException("INVALID_CANONICAL_REQUEST", e); }
+                if (!original.has("xmlMetadata")) throw error(HttpStatus.CONFLICT, "TASK_ID_CONFLICT");
+                request.set("sourceRoot", original.get("sourceRoot"));
+                request.set("targetPath", original.get("targetPath"));
+            } else {
+                request.put("sourceRoot", route.getSourceRoot());
+                request.put("targetPath", route.getTargetRoot());
+            }
+        }
+        String canonical = canonical(request, endpointId);
         if (previous != null) return compare(previous, canonical);
         if (route != null) {
             if (!direction.equals("PUSH") || !route.isEnabled()) throw error(HttpStatus.BAD_REQUEST, "ROUTE_DISABLED");
             if (!endpointId.equals(route.getEndpointId()) || route.getVersion() == null || route.getVersion().isBlank()
                     || route.getSourceRoot() == null || route.getTargetRoot() == null) throw error(HttpStatus.BAD_REQUEST, "ROUTE_NOT_CONFIGURED");
-            String target = required(input, "targetPath", 1000);
-            try { ControlledPaths.relative(route.getTargetRoot()); } catch (IllegalArgumentException e) { throw invalid(); }
-            if (!target.equals(route.getTargetRoot()) && !target.startsWith(route.getTargetRoot() + "/")) throw invalid();
         }
         if (!config.getEndpointIds().contains(endpointId)) throw error(HttpStatus.FORBIDDEN, "ENDPOINT_FORBIDDEN");
         if (direction.equals("PUSH") && !settings.isPushIntakeEnabled()) throw error(HttpStatus.SERVICE_UNAVAILABLE, "ENGINE_NOT_READY");
         if (direction.equals("PULL") && !pulls.isIntakeEnabled()) throw error(HttpStatus.SERVICE_UNAVAILABLE, "ENGINE_NOT_READY");
         if (processors.stream().noneMatch(p -> p.direction().equals(direction))) throw error(HttpStatus.SERVICE_UNAVAILABLE, "ENGINE_NOT_READY");
         String recipient = route != null && route.getNotificationUrl() != null ? route.getNotificationUrl() : config.getNotificationUrl();
-        if (recipient == null || recipient.isBlank())
-            throw error(HttpStatus.SERVICE_UNAVAILABLE, "NOTIFICATION_NOT_CONFIGURED");
-        java.net.URI notificationUrl;
-        try { notificationUrl = java.net.URI.create(recipient); }
-        catch (IllegalArgumentException e) { throw error(HttpStatus.SERVICE_UNAVAILABLE, "NOTIFICATION_NOT_CONFIGURED"); }
-        if (!Set.of("http", "https").contains(notificationUrl.getScheme()) || notificationUrl.getHost() == null
-                || notificationUrl.getUserInfo() != null || notificationUrl.getFragment() != null)
-            throw error(HttpStatus.SERVICE_UNAVAILABLE, "NOTIFICATION_NOT_CONFIGURED");
+        var center = xml ? pushCallbacks.centerPair() : Map.<String, String>of();
+        String notificationUrl = xml ? notificationUrl(center.get("feedback")) : direction.equals("PUSH")
+                ? notificationUrl(PushCallbackService.replacePath(recipient, pushCallbacks.paths(caller).notify)) : null;
+        String completionUrl = xml ? notificationUrl(center.get("completion")) : null;
+        ObjectNode routed = request;
         java.sql.Timestamp now = java.sql.Timestamp.from(Instant.now()); String id = UUID.randomUUID().toString();
         int inserted = tx.execute(status -> {
             Endpoint endpoint = endpoints.lockById(endpointId).orElseThrow(() -> error(HttpStatus.BAD_REQUEST, "ENDPOINT_NOT_FOUND"));
             if (!endpoint.enabled) throw error(HttpStatus.BAD_REQUEST, "ENDPOINT_DISABLED");
+            if (route != null && pushRoutes.archived(caller, type))
+                throw error(HttpStatus.BAD_REQUEST, "ROUTE_DISABLED");
             EndpointRevision revision = revisions.findByEndpointIdAndRevision(endpointId, endpoint.revision).orElseThrow();
             ObjectNode listener = input.has("listenerId") ? listeners.resolveApi(input, caller, revision) : null;
-            ObjectNode effective = input;
+            ObjectNode effective = routed;
             if (listener != null) effective = input.deepCopy().put("sourceId", listener.path("sourceId").asText())
                     .put("sourcePath", listener.path("requestPath").asText()).put("targetPath", listener.path("targetRef").asText());
-            try { validateScope(effective, direction, revision, route); }
+            String resolvedTarget = null;
+            try {
+                if (listener == null) validateScope(effective, direction, revision, route);
+                else if (effective.has("products") || effective.has("sourceRoot")) throw invalid();
+                if (direction.equals("PUSH")) resolvedTarget = resolvePushTarget(revision, route, required(effective, "targetPath", 1000));
+            }
             catch (IllegalArgumentException e) { throw invalid(); }
             String sourceRoot = null;
             if (direction.equals("PUSH")) try {
                 sourceRoot = ControlledPaths.localDirectory(endpointSettings.getLocalRoots().get(route == null ? revision.localSourceRef : route.getSourceRoot())).toString();
             } catch (java.io.IOException | IllegalArgumentException e) { throw invalid(); }
+            ObjectNode pullConfig = null;
+            int listenerRevision = 0;
+            if (direction.equals("PULL")) {
+                if (listener == null) {
+                    pullConfig = listeners.resolveSourceApi(effective, caller, revision);
+                    listeners.rejectConflictingListeners(null, endpointId, required(effective, "sourcePath", 1000), pullConfig);
+                } else {
+                    listenerRevision = listener.remove("listenerRevision").asInt();
+                    pullConfig = listener;
+                }
+                pullConfig = pullCallbacks.snapshot(pullConfig);
+            }
             int count = db.insertTask(id, caller, taskId, entry, direction, endpointId, revision.id,
-                    notificationUrl.toString(), canonical, raw, sourceRoot, now);
+                    pullConfig == null ? notificationUrl : pullFeedbackUrl(pullConfig), canonical, raw, sourceRoot, now);
             if (count == 1 && direction.equals("PUSH")) {
                 ObjectNode snapshot = json.createObjectNode().put("callerId", caller).put("type", type)
                         .put("enabled", true).put("version", route == null ? "legacy-1" : route.getVersion())
                         .put("endpointId", endpointId).put("endpointRevisionId", revision.id)
                         .put("sourceRoot", sourceRoot).put("sourceRef", route == null ? revision.localSourceRef : route.getSourceRoot())
-                        .put("targetRoot", route == null ? revision.writeRoot : ControlledPaths.resolve(revision.writeRoot, route.getTargetRoot()))
-                        .put("notificationUrl", notificationUrl.toString());
+                        .put("targetRoot", route == null ? revision.writeRoot : PushRouteService.destination(revision.writeRoot, route.getTargetRoot()))
+                        .put("notificationUrl", notificationUrl);
+                if (absolutePushRoute(route)) snapshot.put("absoluteTargetPath", resolvedTarget)
+                        .put("deliveryPathBase", relativeDeliveryBase(revision.writeRoot, resolvedTarget));
+                if (xml) snapshot.put("xmlCompletionUrl", completionUrl);
                 TransferTaskRecord insertedTask = taskRecords.findById(id).orElseThrow();
                 insertedTask.pushRouteSnapshot = snapshot.toString();
                 taskRecords.save(insertedTask);
@@ -204,17 +292,10 @@ public class TaskService {
                 }
             }
             if (count == 1 && direction.equals("PULL")) {
-                String source = required(effective, "sourceId", 100);
-                if (listener == null) {
-                    String snapshot = pulls.snapshot(json, effective, revision, caller, endpointSettings, settings);
-                    listeners.rejectConflictingListeners(null, endpointId, required(effective, "sourcePath", 1000), parseJson(snapshot));
-                    pullStore.snapshot(id, source, snapshot);
-                } else {
-                    int listenerRevision = listener.remove("listenerRevision").asInt();
-                    pullStore.snapshot(id, source, listener.toString());
+                pullStore.snapshot(id, required(effective, "sourceId", 100), pullConfig.toString());
+                if (listener != null)
                     pullStore.update("UPDATE transfer_task SET listener_id=?,listener_revision=? WHERE id=?",
                             required(input, "listenerId", 36), listenerRevision, id);
-                }
             }
             return count;
         });
@@ -227,20 +308,25 @@ public class TaskService {
     }
 
     String acceptScanned(String listenerId, int listenerRevision, String trigger, String scope,
-                         JsonNode config, EndpointRevision endpoint) {
+                         ObjectNode config, EndpointRevision endpoint) {
         String id = UUID.randomUUID().toString();
+        config = pullCallbacks.snapshot(config);
         String source = config.path("sourceId").asText();
         ObjectNode input = json.createObjectNode().put("taskId", id).put("direction", "PULL")
                 .put("endpointId", endpoint.endpointId).put("listenerId", listenerId).put("sourceId", source)
                 .put("sourcePath", scope).put("targetPath", config.path("targetRef").asText());
         if (db.insertTask(id, config.path("recipientId").asText(), id, "JSON", "PULL", endpoint.endpointId,
-                endpoint.id, config.path("notificationUrl").asText(), canonical(input, endpoint.endpointId),
+                endpoint.id, pullFeedbackUrl(config), canonical(input, endpoint.endpointId),
                 input.toString(), null, java.sql.Timestamp.from(Instant.now())) != 1)
             throw new IllegalStateException("SCAN_TASK_CONFLICT");
         pullStore.snapshot(id, source, config.toString());
         pullStore.update("UPDATE transfer_task SET pull_scan_complete=true,trigger_type=?,listener_id=?,listener_revision=? WHERE id=?",
                 trigger, listenerId, listenerRevision, id);
         return id;
+    }
+
+    private static String pullFeedbackUrl(JsonNode config) {
+        return notificationUrl(config.path("xmlFeedbackUrl").asText(config.path("notificationUrl").asText(null)));
     }
 
     private Accepted compare(Task task, String canonical) {
@@ -251,6 +337,7 @@ public class TaskService {
     private String canonical(ObjectNode input, String endpointId) {
         ObjectNode value = json.createObjectNode();
         value.put("direction", required(input, "direction", 4)); value.put("endpointId", endpointId);
+        if (input.has("xmlMetadata")) value.set("xmlMetadata", input.get("xmlMetadata"));
         if (input.hasNonNull("sourceCode") || input.hasNonNull("type")) {
             String code = required(input, input.has("type") ? "type" : "sourceCode", 100);
             if (!code.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw invalid();
@@ -267,15 +354,16 @@ public class TaskService {
             if (input.has("fileCount") && (!input.get("fileCount").isIntegralNumber() || input.get("fileCount").asInt(-1) != products.size())) throw invalid();
             ArrayNode normalized = value.putArray("products");
             List<ObjectNode> sorted = new ArrayList<>();
-            Set<String> productIds = new HashSet<>();
+            Map<String, ObjectNode> productIds = new HashMap<>();
             for (JsonNode product : products) {
                 if (!product.isObject() || product.size() > 3) throw invalid();
                 ObjectNode p = json.createObjectNode();
                 String productId = required(product, "productId", 100);
-                if (!productIds.add(productId)) throw invalid();
                 p.put("productId", productId);
                 p.put("productPath", required(product, "productPath", 1000));
                 if (product.hasNonNull("productName")) p.put("productName", required(product, "productName", 200));
+                ObjectNode original = productIds.putIfAbsent(productId, p);
+                if (original != null && (!input.has("xmlMetadata") || !original.equals(p))) throw invalid();
                 sorted.add(p);
             }
             sorted.sort(Comparator.comparing(p -> p.get("productId").asText()));
@@ -287,9 +375,8 @@ public class TaskService {
     private void validateScope(ObjectNode input, String direction, EndpointRevision revision, TransferSettings.Route route) {
         if (direction.equals("PUSH")) {
             if (input.has("sourceId") || input.has("sourcePath")) throw invalid();
-            if (revision.writeRoot == null || (route == null && revision.localSourceRef == null)) throw invalid();
+            if (route == null && revision.localSourceRef == null) throw invalid();
             if (!required(input, "sourceRoot", 100).equals(route == null ? revision.localSourceRef : route.getSourceRoot())) throw invalid();
-            ControlledPaths.resolve(revision.writeRoot, required(input, "targetPath", 1000));
             JsonNode products = input.get("products");
             if (products == null || !products.isArray() || products.isEmpty()) throw invalid();
             for (JsonNode product : products) {
@@ -300,10 +387,30 @@ public class TaskService {
         } else {
             required(input, "sourceId", 100);
             if (revision.readRoot == null || revision.localTargetRef == null) throw invalid();
-            ControlledPaths.resolve(revision.readRoot, required(input, "sourcePath", 1000));
+            PullSettings.resolveScope(revision.readRoot, required(input, "sourcePath", 1000));
             if (!required(input, "targetPath", 100).equals(revision.localTargetRef)) throw invalid();
             if (input.has("products") || input.has("sourceRoot")) throw invalid();
         }
+    }
+
+    private static boolean absolutePushRoute(TransferSettings.Route route) {
+        return route != null && route.getTargetRoot() != null && route.getTargetRoot().startsWith("/");
+    }
+
+    private static String resolvePushTarget(EndpointRevision revision, TransferSettings.Route route, String requested) {
+        if (route == null) return ControlledPaths.resolve(revision.writeRoot, requested);
+        String bound = PushRouteService.destination(revision.writeRoot, route.getTargetRoot());
+        boolean scoped = absolutePushRoute(route);
+        String target = scoped && requested.startsWith("/") ? ControlledPaths.remoteRoot(requested)
+                : ControlledPaths.resolve(revision.writeRoot == null && scoped ? bound : revision.writeRoot, requested);
+        if (!ControlledPaths.within(bound, target)) throw new IllegalArgumentException();
+        return target;
+    }
+
+    private static String relativeDeliveryBase(String endpointRoot, String target) {
+        String root = ControlledPaths.within(endpointRoot, target) ? endpointRoot : "/";
+        if (target.equals(root)) return "";
+        return target.substring(root.equals("/") ? 1 : root.length() + 1);
     }
 
     public Task get(String caller, String id) {
@@ -382,7 +489,18 @@ public class TaskService {
         t.canonicalRequest = row.canonicalRequest; t.executionStatus = row.status; t.phase = row.phase;
         t.acceptanceStatus = row.acceptanceStatus; t.errorType = row.errorType;
         t.errorDetail = row.errorDetail; t.createdAt = row.createdAt; t.updatedAt = row.updatedAt;
-        if (row.pushRouteSnapshot != null) try { t.routeVersion = json.readTree(row.pushRouteSnapshot).path("version").asText(); }
+        if (row.pullConfig != null) try { t.schedulerPull = json.readTree(row.pullConfig).hasNonNull("xmlFeedbackUrl"); }
+        catch (com.fasterxml.jackson.core.JsonProcessingException error) { throw new IllegalStateException("INVALID_PULL_SNAPSHOT", error); }
+        if (row.pushRouteSnapshot != null) try {
+            JsonNode snapshot = json.readTree(row.pushRouteSnapshot);
+            t.routeVersion = snapshot.path("version").asText();
+            t.pushDeliveryPathBase = snapshot.path("deliveryPathBase").asText(null);
+            if (snapshot.hasNonNull("xmlCompletionUrl")) {
+                t.xmlCompletionUrl = snapshot.get("xmlCompletionUrl").asText();
+                JsonNode request = json.readTree(row.canonicalRequest);
+                t.xmlType = request.path("sourceCode").asText();
+            }
+        }
         catch (com.fasterxml.jackson.core.JsonProcessingException error) { throw new IllegalStateException("INVALID_ROUTE_SNAPSHOT", error); }
         return t;
     }
@@ -391,6 +509,14 @@ public class TaskService {
         JsonNode value = node.get(field);
         if (value == null || !value.isTextual() || value.asText().isBlank() || value.asText().length() > max) throw invalid();
         return value.asText();
+    }
+    private static String notificationUrl(String value) {
+        if (value != null && value.length() <= 1000) try {
+            java.net.URI url = java.net.URI.create(value);
+            if (url.getHost() != null && ("http".equals(url.getScheme()) || "https".equals(url.getScheme()))
+                    && url.getUserInfo() == null && url.getFragment() == null) return url.toString();
+        } catch (IllegalArgumentException ignored) { }
+        throw error(HttpStatus.SERVICE_UNAVAILABLE, "NOTIFICATION_NOT_CONFIGURED");
     }
     private static void limit(String raw) { if (raw == null || raw.getBytes(StandardCharsets.UTF_8).length > 32768) throw invalid(); }
     private static ResponseStatusException invalid() { return error(HttpStatus.BAD_REQUEST, "INVALID_TASK"); }

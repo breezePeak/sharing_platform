@@ -11,31 +11,37 @@ const panel = {
     summary: "9007199254740993",
     querySelector(selector) {
         if (selector === "[data-refresh-warning]") return warning;
-        return { replaceWith: value => { this.summary = value; } };
+        if (selector === "[data-probe-running]") return this.running;
+        return { replaceWith: value => { this.summary = value.text; this.running = value.running; } };
     }
 };
 let nextTimer = 0;
 let pending;
 const document = {
     hidden: false,
-    querySelector: () => panel,
+    querySelectorAll: () => [panel],
     addEventListener: (name, callback) => { events[name] = callback; },
     importNode: value => value
 };
-runInNewContext(source, {
+const browser = {
     document, AbortController,
     window: { addEventListener: (name, callback) => { events[name] = callback; } },
-    DOMParser: class { parseFromString(text) { return { querySelector: () => text }; } },
+    DOMParser: class {
+        parseFromString(text) {
+            return { querySelector: () => ({ text, running: text === "running", matches() { return this.running; } }) };
+        }
+    },
     setTimeout: (callback, delay) => { queue.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout: id => queue.delete(id),
     fetch: (url, { signal }) => {
-        assert.equal(url, "/tasks/example/status");
+        assert.equal(url, panel.dataset.statusUrl);
         return new Promise((resolve, reject) => {
             pending = { resolve, reject, signal };
             signal.addEventListener("abort", () => reject(new Error("Aborted")));
         });
     }
-});
+};
+runInNewContext(source, browser);
 
 function tick() {
     const [id, entry] = [...queue].find(([, timer]) => timer.delay === 2000);
@@ -67,5 +73,22 @@ function tick() {
     await new Promise(setImmediate);
     assert.equal(pending.signal.aborted, true);
     assert.equal(queue.size, 0);
-    process.stdout.write("Offline, recovery, exact bytes, visibility and page exit passed.\n");
+
+    panel.dataset = { statusUrl: "/config/endpoints/example/probe-status", refreshMs: "2000",
+        statusSelector: "[data-probe-result]", refreshWhile: "[data-probe-running]" };
+    panel.summary = "waiting";
+    panel.running = true;
+    runInNewContext(source, browser);
+    refresh = tick();
+    pending.resolve({ ok: true, text: async () => "running" });
+    await refresh;
+    assert.equal(panel.summary, "waiting");
+    refresh = tick();
+    pending.resolve({ ok: true, text: async () => "completed" });
+    await refresh;
+    assert.equal(panel.summary, "completed");
+    assert.equal(queue.size, 0);
+    events.visibilitychange();
+    assert.equal(queue.size, 0);
+    process.stdout.write("Offline, recovery, exact bytes, visibility and probe completion passed.\n");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -12,13 +12,12 @@ import static org.assertj.core.api.Assertions.*;
 class FtpFinalReplyTest {
     @Test void aClosedDataStreamWithNegativeFinalReplyIsStillFailure() throws Exception {
         try (NegativeReplyServer server = new NegativeReplyServer()) {
-            EndpointSettings settings = new EndpointSettings(); settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-            CredentialCipher cipher = new CredentialCipher(settings);
+            CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
             EndpointRevision r = new EndpointRevision(); r.id = "test"; r.protocol = EndpointRevision.Protocol.FTP;
             r.auth = EndpointRevision.Auth.PASSWORD; r.host = "127.0.0.1"; r.port = server.socket.getLocalPort();
             r.username = "tester"; r.secret = cipher.encrypt("test-only", r.id);
             r.readRoot = "/"; r.writeRoot = "/"; r.timeoutSeconds = 2; r.passive = true; r.isolatedFtpRoot = true;
-            RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher, settings);
+            RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
             try (RemoteFileClient client = factory.connect(r)) {
                 ByteArrayOutputStream target = new ByteArrayOutputStream();
                 assertThatThrownBy(() -> client.read("/sample.bin", target)).isInstanceOf(IOException.class).hasMessage("READ_COMPLETE_FTP_451");

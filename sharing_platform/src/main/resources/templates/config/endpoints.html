@@ -3,139 +3,200 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>连接配置 · 数据共享平台</title>
+  <title>连接管理 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
+  <script defer th:src="@{/js/task-refresh.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <div>
-      <p class="eyebrow">平台配置 · ENDPOINT REGISTRY</p>
-      <h1>FTP / SFTP 连接管理</h1>
-    </div>
-    <div class="actions">
-      <a class="button button-secondary" th:href="@{/config/listeners}">拉取监听</a>
-      <a class="button button-secondary" th:href="@{/config/routes}">来源与路由</a>
-      <a class="button" th:href="@{/config/endpoints/new}">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-        </svg>
-        <span>新增连接</span>
-      </a>
-    </div>
-  </div>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
 
-  <div class="callout" role="region" aria-label="探测与校验准则">
-    <div class="callout-item">
-      <svg class="callout-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
-      </svg>
-      <p>
-        <strong>异步能力探测与版本绑定</strong>
-        检测异步执行，刷新页面查看结果。旧版本结果不代表当前配置可用，每次任务仍需预检查。
-      </p>
-    </div>
-    <div class="callout-item">
-      <svg class="callout-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-      </svg>
-      <p>
-        <strong>读写职责严格分离</strong>
-        读源检测只表示配置的读取测试对象已通过；写入目标的回读仅用于目标完整性验证，两者互不替代。
-      </p>
-    </div>
-  </div>
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>资源配置</span>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current">连接管理</span>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <a class="btn btn-primary" th:href="@{/config/endpoints/new}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>新增连接</span>
+        </a>
+      </div>
+    </header>
 
-  <section class="empty" th:if="${#lists.isEmpty(rows)}">
-    <div class="empty-icon-box" aria-hidden="true">
-      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
-      </svg>
-    </div>
-    <h2>暂无已注册的 FTP / SFTP 连接</h2>
-    <p>新增远端连接节点后，可执行真实读写探测、SHA-256 回读完整性校验及原子重命名能力验证。</p>
-    <div class="actions" style="justify-content: center; margin-top: 1.5rem;">
-      <a class="button" th:href="@{/config/endpoints/new}">+ 立即新增连接</a>
-    </div>
-  </section>
-
-  <article class="endpoint-card" th:each="row : ${rows}">
-    <div class="endpoint-card-header">
-      <div>
-        <div class="endpoint-title-row">
-          <span class="badge badge-protocol" th:text="${row.protocol}">FTP</span>
-          <h2><a th:href="@{/config/endpoints/{id}(id=${row.id})}" th:text="${row.name}">连接</a></h2>
-          <span th:class="${row.enabled ? 'badge badge-enabled' : 'badge badge-disabled'}"
-                th:text="${row.enabled ? '已启用' : '已停用'}">已启用</span>
-        </div>
-        <div class="endpoint-meta">
-          <span class="host-pill"><strong th:text="${row.host}">127.0.0.1</strong>:<span th:text="${row.port}">21</span></span>
-          <span class="meta-sep">|</span>
-          <span>修订版本 <strong>v<span th:text="${row.revision}">1</span></strong></span>
-          <span class="meta-sep">|</span>
-          <span>连接编号：<code th:text="${row.id}"></code></span>
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1>连接管理</h1>
+          <p class="page-subtitle">统一维护 FTP / FTPS / SFTP 远端节点、加密凭据修订版本与异步读写能力探测。</p>
         </div>
       </div>
 
-      <div class="actions">
-        <a class="button button-secondary" th:href="@{/config/endpoints/{id}(id=${row.id})}">编辑配置</a>
-        <form method="post" th:action="@{/config/endpoints/{id}/toggle(id=${row.id})}">
-          <input type="hidden" name="_csrf" th:value="${csrfToken}">
-          <input type="hidden" name="nonce" th:value="${operationNonce}">
-          <input type="hidden" name="revision" th:value="${row.revision}">
-          <button class="button-secondary" th:if="${!row.enabled}">启用</button>
-          <details th:if="${row.enabled}">
-            <summary>停用连接</summary>
-            <p>停止接收新任务，在途任务按原快照继续。</p>
-            <button class="button-secondary">确认停用</button>
-          </details>
-        </form>
-        <form method="post" th:action="@{/config/endpoints/{id}/probe(id=${row.id})}">
-          <input type="hidden" name="_csrf" th:value="${csrfToken}">
-          <input type="hidden" name="nonce" th:value="${operationNonce}">
-          <input type="hidden" name="revision" th:value="${row.revision}">
-          <button th:disabled="${!row.enabled}">检测能力</button>
-        </form>
-      </div>
-    </div>
+      <!-- 空状态 -->
+      <section class="empty-state" th:if="${#lists.isEmpty(rows)}">
+        <div class="empty-state-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/>
+          </svg>
+        </div>
+        <h2>暂无连接</h2>
+        <p>先保存连接与凭证，再在推送配置或拉取配置中设置目录。</p>
+        <div class="btn-group" style="margin-top: 6px;">
+          <a class="btn btn-primary" th:href="@{/config/endpoints/new}">新增连接</a>
+        </div>
+      </section>
 
-    <div class="probe-section" th:if="${row.probe == null}">
-      <div class="probe-unknown-bar">
-        <span>健康状态：<strong>UNKNOWN</strong>（尚未执行探测）</span>
-        <span>远端容量：<strong>UNKNOWN</strong></span>
-      </div>
-    </div>
+      <!-- 连接节点列表 -->
+      <section class="node-list" th:unless="${#lists.isEmpty(rows)}" aria-label="连接台账">
+        <article class="node-card" th:each="row : ${rows}">
+          <div class="node-head">
+            <div class="node-identity">
+              <div class="node-title-row">
+                <span class="proto-tag" th:classappend="|proto-${row.protocol}|" th:text="${row.protocol}">FTP</span>
+                <h2 class="node-title"><a th:href="@{/config/endpoints/{id}(id=${row.id})}" th:text="${row.name}">连接名称</a></h2>
+                <span class="badge badge-dot"
+                      th:classappend="${row.enabled ? 'tone-success' : 'tone-neutral'}"
+                      th:text="${row.enabled ? '已启用' : '已停用'}">已启用</span>
+              </div>
+              <div class="node-meta">
+                <span class="mono" th:text="|${row.host}:${row.port}|">127.0.0.1:21</span>
+                <span class="meta-divider">·</span>
+                <span class="num" th:text="|修订 v${row.revision}|">修订 v1</span>
+                <span class="meta-divider">·</span>
+                <span class="node-id-group">
+                  <span>连接编号</span>
+                  <code class="node-id-code" th:title="${row.id}" th:text="${row.id}"></code>
+                  <button type="button" class="copy-btn" th:attr="data-copy=${row.id}" title="复制连接编号" aria-label="复制连接编号">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </span>
+              </div>
+            </div>
 
-    <section class="probe-section" th:if="${row.probe != null}" aria-label="最近检测">
-      <p th:if="${row.stale}" class="notice" style="margin-top:0;">检测已过期：以下属于旧配置版本，请重新检测。</p>
-      <div class="probe-header-bar">
-        <span>最近探测时间：<strong th:text="${row.probe.startedAt}"></strong></span>
-        <span>执行状态：<strong th:text="${row.probe.status}"></strong></span>
-        <span>探测快照编号：<code th:text="${row.probe.revisionId}"></code></span>
-      </div>
+            <div class="btn-group">
+              <a class="btn btn-secondary btn-sm" th:href="@{/config/endpoints/{id}(id=${row.id})}">编辑</a>
+              <form method="post" class="inline-form" th:action="@{/config/endpoints/{id}/toggle(id=${row.id})}">
+                <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                <input type="hidden" name="nonce" th:value="${operationNonce}">
+                <input type="hidden" name="revision" th:value="${row.revision}">
+                <button type="submit" class="btn btn-secondary btn-sm" th:if="${!row.enabled}">启用</button>
+                <button type="submit" class="btn btn-danger-outline btn-sm" th:if="${row.enabled}"
+                        data-confirm-form
+                        data-confirm-title="确认停用连接"
+                        th:attr="data-confirm-message=|停用「${row.name}」后将停止接收新任务与新探测，已在途任务按原配置快照继续执行。|"
+                        data-confirm-label="确认停用">停用</button>
+              </form>
+              <form method="post" class="inline-form" th:action="@{/config/endpoints/{id}/probe(id=${row.id})}">
+                <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                <input type="hidden" name="nonce" th:value="${operationNonce}">
+                <input type="hidden" name="revision" th:value="${row.revision}">
+                <button type="submit" class="btn btn-primary btn-sm" th:disabled="${!row.enabled}">检测能力</button>
+              </form>
+            </div>
+          </div>
 
-      <div class="probe-metrics">
-        <div class="metric-item" th:classappend="${row.probe.canRead ? 'metric-pass' : 'metric-fail'}">读源检测 <span th:text="${row.probe.canRead}"></span></div>
-        <div class="metric-item" th:classappend="${row.probe.canWrite ? 'metric-pass' : 'metric-fail'}">写入 <span th:text="${row.probe.canWrite}"></span></div>
-        <div class="metric-item" th:classappend="${row.probe.verified ? 'metric-pass' : 'metric-fail'}">写入目标完整性 <span th:text="${row.probe.verified}"></span></div>
-        <div class="metric-item" th:classappend="${row.probe.canRename ? 'metric-pass' : 'metric-fail'}">重命名 <span th:text="${row.probe.canRename}"></span></div>
-        <div class="metric-item">容量 <span th:text="${row.probe.capacity}"></span></div>
-      </div>
+          <!-- 尚未检测 -->
+          <div class="node-body" th:if="${row.result == null}">
+            <div class="probe-summary-bar">
+              <div class="probe-meta-group">
+                <span class="badge badge-dot tone-neutral">尚未检测</span>
+                <span>点击「检测能力」可执行连通性、读写与完整性回读验证。</span>
+              </div>
+            </div>
+          </div>
 
-      <p th:if="${!row.stale}"
-         th:class="${row.probe.strictPush ? 'strict-verdict verdict-pass' : 'strict-verdict verdict-readonly'}"
-         th:text="${row.probe.strictPush ? '满足本次探测的严格推送条件' : '尚不满足严格推送条件；只读连接可单独用于拉取'}"></p>
+          <!-- 最近检测结果（检测中自动局部刷新） -->
+          <section class="node-body" th:if="${row.result != null}" th:with="result=${row.result}" aria-label="最近检测"
+                   th:attr="data-status-url=${result.running} ? @{/config/endpoints/{id}/probe-status(id=${row.id})} : null,data-refresh-ms=${refresh}"
+                   data-status-selector="[data-probe-result]" data-refresh-while="[data-probe-running]">
+            <div th:fragment="probeResult" data-probe-result th:attr="data-probe-running=${result.running ? 'true' : null}">
+              <div class="alert alert-warning" th:if="${result.stale}" style="margin-top: 0;">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <span>检测已过期，当前配置需要重新检测。</span>
+              </div>
 
-      <details>
-        <summary>查看探测阶段明细与诊断日志</summary>
-        <pre th:text="${row.probe.details}"></pre>
-      </details>
+              <div class="probe-overview-row">
+                <div class="probe-meta-group">
+                  <span class="badge badge-dot"
+                        th:classappend="${ui.tone(result.probe.status)}"
+                        th:text="${result.statusLabel}">检测完成</span>
+                  <span class="badge"
+                        th:if="${result.completed && !result.stale}"
+                        th:classappend="${result.probe.strictPush ? 'tone-success' : 'tone-neutral'}"
+                        th:text="${result.probe.strictPush ? '满足本次探测的严格推送条件' : '本次探测未满足严格推送条件'}"></span>
+                </div>
 
-      <p class="notice" th:if="${!#strings.isEmpty(row.probe.residuals)}" style="margin-top:0.85rem;">残留或创建结果未知的路径（人工核对归属后处理）：</p>
-      <pre th:if="${!#strings.isEmpty(row.probe.residuals)}" th:text="${row.probe.residuals}"></pre>
-    </section>
-  </article>
-</main>
+                <div class="cap-matrix probe-metrics" th:if="${result.completed}"
+                     th:with="read=${result.metric(result.probe.canRead, 'READ')},
+                              write=${result.metric(result.probe.canWrite, 'WRITE')},
+                              verified=${result.metric(result.probe.verified, 'SIZE_AND_READBACK_SHA256')},
+                              rename=${result.metric(result.probe.canRename, 'RENAME')}">
+                  <div class="cap-item" th:classappend="${read == '通过' ? 'cap-pass' : (read == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">读源检测</span>
+                    <span class="cap-val" th:text="${read}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${write == '通过' ? 'cap-pass' : (write == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">写入</span>
+                    <span class="cap-val" th:text="${write}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${verified == '通过' ? 'cap-pass' : (verified == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">写入目标完整性</span>
+                    <span class="cap-val" th:text="${verified}">通过</span>
+                  </div>
+                  <div class="cap-item" th:classappend="${rename == '通过' ? 'cap-pass' : (rename == '未通过' ? 'cap-fail' : 'cap-skip')}">
+                    <span class="cap-label">重命名</span>
+                    <span class="cap-val" th:text="${rename}">通过</span>
+                  </div>
+                  <div class="cap-item cap-skip">
+                    <span class="cap-label">可用容量</span>
+                    <span class="cap-val cap-metric mono" th:text="${ui.capacity(result.probe.capacity)}">未知</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="alert alert-info" th:if="${result.running}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>正在检测连接与目录权限，完成后将自动展示结果。</span>
+              </div>
+
+              <div class="probe-foot-row">
+                <details class="diag-box" th:unless="${result.running}">
+                  <summary>查看探测阶段明细与诊断日志</summary>
+                  <pre class="log-pre" th:text="${result.probe.details}"></pre>
+                </details>
+                <div class="probe-meta-side mono">
+                  <span th:title="${result.probe.revisionId}"
+                        th:text="|快照 ${ui.shortId(result.probe.revisionId)}|"></span>
+                  <span class="meta-divider">·</span>
+                  <span th:text="|探测时间 ${ui.time(result.probe.startedAt)}|"></span>
+                </div>
+              </div>
+
+              <div class="alert alert-warning" th:if="${!result.running && !#strings.isEmpty(result.probe.residuals)}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <div style="width: 100%;">
+                  <strong>残留或创建结果未知的路径（请人工核对归属后处理）：</strong>
+                  <pre class="log-pre" style="margin-top: 8px; border-radius: 6px;" th:text="${result.probe.residuals}"></pre>
+                </div>
+              </div>
+            </div>
+            <div class="alert alert-warning" data-refresh-warning hidden role="status">
+              <span>暂时无法刷新检测结果，稍后会自动重试。</span>
+            </div>
+          </section>
+        </article>
+      </section>
+    </main>
+  </div>
+</div>
+
+<dialog th:replace="~{fragments :: confirmModal}"></dialog>
 </body>
 </html>

@@ -33,13 +33,13 @@ class EndpointIT {
     private static final String USER = TestDatabase.require(System.getenv(), "TEST_DB_USERNAME");
     private static final String PASSWORD = TestDatabase.require(System.getenv(), "TEST_DB_PASSWORD");
     private static final String SCHEMA = "endpoint_it_" + UUID.randomUUID().toString().replace("-", "");
-    private static final String KEY = Base64.getEncoder().encodeToString(new byte[32]);
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
-        p.add("spring.flyway.default-schema", () -> SCHEMA); p.add("platform.endpoints.master-key", () -> KEY);
+        p.add("spring.flyway.default-schema", () -> SCHEMA);
     }
     @Autowired EndpointService service;
+    @Autowired EndpointSettings endpointSettings;
     @Autowired EndpointRepository endpoints;
     @Autowired EndpointRevisionRepository revisions;
     @Autowired EndpointProbeRepository probes;
@@ -162,14 +162,47 @@ class EndpointIT {
             EndpointProbe p = finish(runner.start(id, 1));
             assertThat(p.status).as(p.details).isEqualTo("COMPLETED");
             assertThat(p.canRead).as(p.details).isFalse();
-            assertThat(p.details).contains(protocol == EndpointRevision.Protocol.FTP ? "READ: READ_OPEN_FTP_550" : "READ: SFTP_STATUS_3");
+            assertThat(p.details).contains(protocol == EndpointRevision.Protocol.SFTP ? "READ: SFTP_STATUS_3" : "READ: READ_OPEN_FTP_550");
             assertThat(p.canWrite).as(p.details).isTrue(); assertThat(p.verified).as(p.details).isTrue();
             assertThat(p.canRename).isTrue(); assertThat(p.residuals).isEmpty(); assertThat(p.isStrictPush()).isTrue();
             String html = mvc.perform(get("/config/endpoints")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
             String row = html.substring(html.indexOf("连接编号：<code>" + id));
             row = row.substring(0, row.indexOf("</article>"));
-            assertThat(row).contains("读源检测 <span>false</span>", "写入目标完整性 <span>true</span>", "READ:", "满足本次探测的严格推送条件");
+            assertProbeMetric(row, "读源检测", "未通过");
+            assertProbeMetric(row, "写入目标完整性", "通过");
+            assertThat(row).contains("READ:", "满足本次探测的严格推送条件");
         }
+    }
+
+    @Test void probeStatusHidesPendingMetricsAndDistinguishesChecksThatDidNotRun() throws Exception {
+        EndpointForm form = new EndpointForm();
+        form.name = "status test"; form.host = "127.0.0.1"; form.username = "tester";
+        form.password = "fixture-only"; form.readRoot = "/"; form.isolatedFtpRoot = true;
+        String id = service.save(null, form);
+        EndpointProbe probe = store.create(id, 1);
+        String url = "/config/endpoints/" + id + "/probe-status";
+        mvc.perform(get("/config/endpoints")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("data-status-url=\"" + url + "\"")));
+        mvc.perform(get(url)).andExpect(status().isOk())
+                .andExpect(content().string(containsString("检测中")))
+                .andExpect(content().string(containsString("data-probe-running")))
+                .andExpect(content().string(not(containsString("probe-metrics"))));
+
+        probe.status = "COMPLETED";
+        probe.details = "LIST: OK\nREAD: NOT_TESTED_SPECIFY_TEST_OBJECT\nWRITE: OK\nSIZE_AND_READBACK_SHA256: OK\nRENAME: OK";
+        probe.canWrite = true; probe.verified = true; probe.canRename = true;
+        store.finish(probe);
+        String html = mvc.perform(get(url)).andExpect(status().isOk())
+                .andExpect(content().string(containsString("检测完成")))
+                .andExpect(content().string(not(containsString("data-probe-running"))))
+                .andReturn().getResponse().getContentAsString();
+        assertProbeMetric(html, "读源检测", "未检测");
+        assertProbeMetric(html, "写入目标完整性", "通过");
+    }
+
+    private static void assertProbeMetric(String html, String label, String status) {
+        assertThat(html).containsPattern("<span class=\"cap-label\">" + label
+                + "</span>\\s*<span class=\"cap-val\">" + status + "</span>");
     }
 
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)
@@ -219,7 +252,7 @@ class EndpointIT {
         }
         String[] args = {"--server.port=0", "--spring.datasource.url=" + URL, "--spring.datasource.username=" + USER,
                 "--spring.datasource.password=" + PASSWORD, "--spring.datasource.hikari.schema=" + SCHEMA,
-                "--spring.flyway.default-schema=" + SCHEMA, "--platform.endpoints.master-key=" + KEY};
+                "--spring.flyway.default-schema=" + SCHEMA};
         try (var context = new SpringApplicationBuilder(App.class).profiles("test").run(args)) {
             EndpointService restarted = context.getBean(EndpointService.class);
             assertThat(restarted.current(id).revision).isEqualTo(5);
@@ -274,7 +307,7 @@ class EndpointIT {
         var matcher = java.util.regex.Pattern.compile("name=\"_csrf\" value=\"([^\"]+)\"").matcher(page.body());
         assertThat(matcher.find()).isTrue();
         String body = "_csrf=" + matcher.group(1) + "&name=%3Cscript%3Ewire-test%3C%2Fscript%3E&host=127.0.0.1&port=21"
-                + "&username=tester&password=runtime-form-secret&readRoot=%2F&isolatedFtpRoot=true&enabled=true";
+                + "&username=tester&password=runtime-form-secret&isolatedFtpRoot=true&enabled=true";
         var saved = client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/config/endpoints"))
                 .header("Content-Type", "application/x-www-form-urlencoded").POST(java.net.http.HttpRequest.BodyPublishers.ofString(body)).build(),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -287,6 +320,37 @@ class EndpointIT {
                 .header("Content-Type", "application/x-www-form-urlencoded").POST(java.net.http.HttpRequest.BodyPublishers.ofString("name=forged")).build(),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
         assertThat(forged.statusCode()).isEqualTo(403);
+    }
+
+    @Test void pullDirectoryFormPreservesConnectionCredentialsAndLegacyPushScope() throws Exception {
+        endpointSettings.getLocalRoots().put("directory-test", root.toString());
+        var form = new EndpointForm();
+        form.name = "Separated configuration"; form.host = "127.0.0.1";
+        form.username = "tester"; form.password = "fixture-only"; form.isolatedFtpRoot = true;
+        form.writeRoot = "/out"; form.probeDirectory = "probe"; form.localSourceRef = "directory-test";
+        String id = service.save(null, form);
+        assertThat(service.current(id).readRoot).isNull();
+        assertThat(service.current(id).writeRoot).isEqualTo("/out");
+        var page = mvc.perform(get("/config/endpoints/" + id)).andExpect(status().isOk())
+                .andExpect(content().string(not(containsString("name=\"readRoot\"")))).andReturn();
+        var session = (MockHttpSession) page.getRequest().getSession(false);
+        String csrf = (String) session.getAttribute(EndpointCsrfFilter.TOKEN);
+        String pull = "/config/pull/directories/" + id;
+        mvc.perform(get(pull)).andExpect(status().isOk()).andExpect(content().string(containsString("本地落地目录")))
+                .andExpect(content().string(containsString("href=\"/config/routes#pull-config\"")));
+        mvc.perform(post(pull).session(session).param("_csrf", csrf).param("revision", "1").param("remoteRoot", "/in")
+                .param("probePath", "sample.bin").param("localRoot", "directory-test"))
+                .andExpect(redirectedUrl("/config/routes#pull-config"));
+        mvc.perform(post("/config/endpoints/" + id).session(session).param("_csrf", csrf).param("revision", "2")
+                .param("name", "Renamed connection").param("host", "127.0.0.1").param("username", "tester")
+                .param("isolatedFtpRoot", "true")).andExpect(redirectedUrl("/config/endpoints"));
+        var saved = service.current(id);
+        assertThat(saved.name).isEqualTo("Renamed connection");
+        assertThat(saved.readRoot).isEqualTo("/in");
+        assertThat(saved.writeRoot).isEqualTo("/out");
+        assertThat(saved.localSourceRef).isEqualTo("directory-test");
+        assertThat(saved.localTargetRef).isEqualTo("directory-test");
+        assertThat(cipher.decrypt(saved)).isEqualTo("fixture-only");
     }
 
     private EndpointProbe finish(String probeId) {

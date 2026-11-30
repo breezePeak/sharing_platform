@@ -53,8 +53,9 @@ public class NotificationDispatcher {
         if (updated == 0) return;
         String error = null, ack = null;
         try {
+            String protocol = (String) row.get("protocol");
             HttpRequest request = HttpRequest.newBuilder(URI.create((String) row.get("recipient_url")))
-                    .timeout(Duration.ofSeconds(10)).header("Content-Type", row.get("protocol").equals("XML") ? "application/xml" : "application/json")
+                    .timeout(Duration.ofSeconds(10)).header("Content-Type", protocol.equals("JSON") ? "application/json" : "application/xml")
                     .POST(HttpRequest.BodyPublishers.ofString((String) row.get("payload"))).build();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             CompletableFuture<HttpResponse<InputStream>> pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
@@ -65,24 +66,27 @@ public class NotificationDispatcher {
                 response.body().close();
                 throw new IllegalStateException("HTTP " + response.statusCode());
             }
-            String body;
             try (InputStream stream = response.body()) {
-                Future<byte[]> reading = readers.submit(() -> stream.readNBytes(4097));
-                try {
-                    byte[] bytes = reading.get(remaining(deadline), TimeUnit.NANOSECONDS);
-                    if (bytes.length > 4096) throw new IllegalStateException("ACK_TOO_LARGE");
-                    body = new String(bytes, StandardCharsets.UTF_8);
-                } catch (Exception e) { reading.cancel(true); pending.cancel(true); throw e; }
+                if (LegacyXml.SCHEDULER_PROTOCOL.equals(protocol)) ack = "HTTP " + response.statusCode();
+                else {
+                    Future<byte[]> reading = readers.submit(() -> stream.readNBytes(4097));
+                    String body;
+                    try {
+                        byte[] bytes = reading.get(remaining(deadline), TimeUnit.NANOSECONDS);
+                        if (bytes.length > 4096) throw new IllegalStateException("ACK_TOO_LARGE");
+                        body = new String(bytes, StandardCharsets.UTF_8);
+                    } catch (Exception e) { reading.cancel(true); pending.cancel(true); throw e; }
+                    if (protocol.equals("XML")) {
+                        if (!LegacyXml.ack(body, id, taskId)) throw new IllegalStateException("ACK_MISMATCH");
+                    } else {
+                        JsonNode parsed = json.readTree(body);
+                        if (!parsed.path("accepted").isBoolean() || !parsed.path("accepted").asBoolean()
+                                || !id.equals(parsed.path("notificationId").asText())
+                                || !taskId.equals(parsed.path("taskRecordId").asText())) throw new IllegalStateException("ACK_MISMATCH");
+                    }
+                    ack = body;
+                }
             }
-            if (row.get("protocol").equals("XML")) {
-                if (!LegacyXml.ack(body, id, taskId)) throw new IllegalStateException("ACK_MISMATCH");
-            } else {
-                JsonNode parsed = json.readTree(body);
-                if (!parsed.path("accepted").isBoolean() || !parsed.path("accepted").asBoolean()
-                        || !id.equals(parsed.path("notificationId").asText())
-                        || !taskId.equals(parsed.path("taskRecordId").asText())) throw new IllegalStateException("ACK_MISMATCH");
-            }
-            ack = body;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); error = "INTERRUPTED";
         } catch (Exception e) {

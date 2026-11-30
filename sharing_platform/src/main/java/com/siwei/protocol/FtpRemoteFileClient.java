@@ -10,12 +10,15 @@ import org.apache.commons.net.DefaultSocketFactory;
 import org.apache.commons.net.ftp.*;
 
 final class FtpRemoteFileClient extends ScopedRemoteClient {
-    private final FTPClient ftp = new FTPClient();
+    private final FTPClient ftp;
+    private final int tlsControlPort;
     private final Set<Closeable> sockets = new HashSet<>();
     private boolean closed;
-    FtpRemoteFileClient(EndpointRevision config, String password) throws IOException {
+    FtpRemoteFileClient(EndpointRevision config) throws IOException {
         super(config);
         if (!config.isolatedFtpRoot) throw new IOException("FTP_ISOLATED_ACCOUNT_REQUIRED");
+        tlsControlPort = config.protocol == EndpointRevision.Protocol.FTPS ? config.port : 0;
+        ftp = tlsControlPort != 0 ? new ExplicitFtpsClient(config.fingerprint) : new FTPClient();
         // Commons Net 3.13 uses this factory for both control and passive data sockets, before connect/handshake.
         ftp.setSocketFactory(new DefaultSocketFactory() {
             @Override public Socket createSocket() throws IOException { return newSocket(); }
@@ -26,7 +29,9 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
             @Override public ServerSocket createServerSocket(int port, int backlog, InetAddress address) throws IOException {
                 ServerSocket server = track(new ServerSocket() {
                     @Override public Socket accept() throws IOException {
-                        return track(super.accept());
+                        TrackedSocket socket = new TrackedSocket();
+                        implAccept(socket);
+                        return track(socket);
                     }
                     @Override public void close() throws IOException {
                         try { super.close(); } finally { untrack(this); }
@@ -51,6 +56,7 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
             ftp.setSoTimeout(config.timeoutSeconds * 1000);
             require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "CONNECT");
             require(ftp.login(config.username, password), "AUTHENTICATION");
+            if (ftp instanceof ExplicitFtpsClient) ((ExplicitFtpsClient) ftp).protectDataChannel();
             require(ftp.setFileType(FTP.BINARY_FILE_TYPE), "BINARY_TYPE");
             if (config.passive) ftp.enterLocalPassiveMode(); else ftp.enterLocalActiveMode();
         } catch (IOException | RuntimeException e) {
@@ -60,11 +66,20 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
     }
 
     private Socket newSocket() throws IOException {
-        return track(new Socket() {
-            @Override public void close() throws IOException {
-                try { super.close(); } finally { untrack(this); }
-            }
-        });
+        return track(new TrackedSocket());
+    }
+
+    private final class TrackedSocket extends Socket {
+        TrackedSocket() throws SocketException { super((SocketImpl) null); }
+
+        @Override public int getPort() {
+            // JSSE takes the session-cache port from the underlying socket, even for layered TLS.
+            return tlsControlPort != 0 && isConnected() ? tlsControlPort : super.getPort();
+        }
+
+        @Override public void close() throws IOException {
+            try { super.close(); } finally { untrack(this); }
+        }
     }
     private <T extends Closeable> T track(T socket) throws IOException {
         synchronized (sockets) {

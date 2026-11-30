@@ -10,12 +10,7 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
 platform:
-  console:
-    username: ${CONSOLE_USERNAME}
-    password: ${CONSOLE_PASSWORD}
   endpoints:
-    master-key: ${ENDPOINT_MASTER_KEY}
-    key-directory: ${ENDPOINT_KEY_DIRECTORY}
     local-roots:
       source: ${SHARING_SOURCE_ROOT}
       delivery: ${SHARING_DELIVERY_ROOT}
@@ -23,12 +18,19 @@ platform:
     dispatch-enabled: ${SHARING_DISPATCH_ENABLED:true}
   transfers:
     push-intake-enabled: ${SHARING_PUSH_INTAKE_ENABLED:true}
-    provisional-xml-enabled: false
     callers:
       consumer:
-        token: ${SHARING_CONSUMER_TOKEN}
         endpoint-ids: [replace-after-creating-endpoint]
         notification-url: ${SHARING_CONSUMER_NOTIFICATION_URL}
+      # scheduler:
+      #   endpoint-ids: [replace-after-creating-endpoint]
+      #   xml-feedback-url: ${SHARING_SCHEDULER_FEEDBACK_URL}
+      #   xml-completion-url: ${SHARING_SCHEDULER_COMPLETION_URL}
+      #   routes:
+      #     P6D-01:
+      #       endpoint-id: replace-after-creating-endpoint
+      #       source-root: source
+      #       target-root: deliver
   pulls:
     intake-enabled: ${SHARING_PULL_INTAKE_ENABLED:true}
     listeners:

@@ -1,7 +1,6 @@
 package com.siwei.protocol;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.util.function.Consumer;
 import java.util.concurrent.*;
 import javax.annotation.PreDestroy;
@@ -11,13 +10,12 @@ import org.springframework.stereotype.Component;
 @Component
 public class RemoteFileClientFactory {
     private final CredentialCipher cipher;
-    private final EndpointSettings settings;
     private final java.util.Set<RemoteFileClient> active = ConcurrentHashMap.newKeySet();
     private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, runnable -> {
         Thread thread = new Thread(runnable, "remote-inactivity"); thread.setDaemon(true); return thread;
     });
-    public RemoteFileClientFactory(CredentialCipher cipher, EndpointSettings settings) {
-        this.cipher = cipher; this.settings = settings; timer.setRemoveOnCancelPolicy(true);
+    public RemoteFileClientFactory(CredentialCipher cipher) {
+        this.cipher = cipher; timer.setRemoveOnCancelPolicy(true);
     }
 
     public RemoteFileClient connect(EndpointRevision config) throws IOException {
@@ -29,18 +27,15 @@ public class RemoteFileClientFactory {
     }
 
     private RemoteFileClient connect(EndpointRevision config, Consumer<RemoteFileClient> onCreate, boolean timed) throws IOException {
-        if (config.auth == EndpointRevision.Auth.PASSWORD && !config.hasSecret()) throw new IOException("CREDENTIAL_MISSING");
-        if (config.auth == EndpointRevision.Auth.KEY && config.keyFile == null) throw new IOException("CREDENTIAL_MISSING");
+        if (config.needsPasswordReentry()) throw new IOException("PASSWORD_REENTRY_REQUIRED");
+        if (!config.hasSecret()) throw new IOException("CREDENTIAL_MISSING");
         String password = cipher.decrypt(config);
-        if (config.protocol == EndpointRevision.Protocol.FTP) {
-            FtpRemoteFileClient client = new FtpRemoteFileClient(config, password);
+        if (config.protocol != EndpointRevision.Protocol.SFTP) {
+            FtpRemoteFileClient client = new FtpRemoteFileClient(config);
             return connect(client, config.timeoutSeconds, timed, onCreate, () -> client.connect(config, password));
         }
-        Path key = config.auth == EndpointRevision.Auth.KEY ? ControlledPaths.keyFile(settings.getKeyDirectory(), config.keyFile) : null;
-        if (key != null && (config.keyDigest == null || !config.keyDigest.equals(ControlledPaths.keyDigest(key))))
-            throw new IOException("PRIVATE_KEY_CHANGED_RECONFIGURE_REQUIRED");
-        SftpRemoteFileClient client = new SftpRemoteFileClient(config, password, key);
-        return connect(client, config.timeoutSeconds, timed, onCreate, () -> client.connect(config, password, key));
+        SftpRemoteFileClient client = new SftpRemoteFileClient(config);
+        return connect(client, config.timeoutSeconds, timed, onCreate, () -> client.connect(config, password));
     }
 
     private RemoteFileClient connect(RemoteFileClient underlying, int timeout, boolean timed, Consumer<RemoteFileClient> onCreate, Connection start) throws IOException {

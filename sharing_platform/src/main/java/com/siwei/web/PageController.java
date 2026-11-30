@@ -46,7 +46,39 @@ public class PageController {
 
     @GetMapping("/services")
     public String services(Model model) {
-        model.addAttribute("services", console.services());
+        List<Map<String, Object>> services = console.services();
+        if (services == null) services = List.of();
+        Map<String, Object> taskSummary = console.taskSummary();
+        if (taskSummary == null) taskSummary = Map.of();
+        int enabledEndpoints = 0, healthyEndpoints = 0, warnEndpoints = 0, totalListeners = 0, enabledListeners = 0;
+        for (var s : services) {
+            boolean enabled = Boolean.TRUE.equals(s.get("enabled"));
+            if (enabled) enabledEndpoints++;
+            Object probeStatus = s.get("probe_status");
+            boolean stale = Boolean.TRUE.equals(s.get("stale"));
+            if ("COMPLETED".equals(probeStatus) && !stale) healthyEndpoints++;
+            else if (enabled) warnEndpoints++;
+            Object ls = s.get("listeners");
+            if (ls instanceof List<?>) {
+                for (Object item : (List<?>) ls) {
+                    totalListeners++;
+                    if (item instanceof Map<?, ?> && Boolean.TRUE.equals(((Map<?, ?>) item).get("enabled"))) enabledListeners++;
+                }
+            }
+        }
+        Map<String, Object> stats = new java.util.LinkedHashMap<>();
+        stats.put("totalEndpoints", services.size());
+        stats.put("enabledEndpoints", enabledEndpoints);
+        stats.put("healthyEndpoints", healthyEndpoints);
+        stats.put("warnEndpoints", warnEndpoints);
+        stats.put("totalListeners", totalListeners);
+        stats.put("enabledListeners", enabledListeners);
+        stats.put("activeTasks", taskSummary.getOrDefault("active", 0L));
+        stats.put("attentionTasks", taskSummary.getOrDefault("attention", 0L));
+        stats.put("failedTasks", taskSummary.getOrDefault("failed", 0L));
+        stats.put("pendingNotices", taskSummary.getOrDefault("pending_notices", 0L));
+        model.addAttribute("services", services);
+        model.addAttribute("stats", stats);
         return "services";
     }
 
@@ -61,6 +93,16 @@ public class PageController {
         return "config/routes";
     }
 
+    @GetMapping("/config/push")
+    String previousPushConfiguration() {
+        return "redirect:/config/routes#push-config";
+    }
+
+    @GetMapping("/config/pull")
+    String previousPullConfiguration() {
+        return "redirect:/config/routes#pull-config";
+    }
+
     @GetMapping("/tasks")
     public String tasks(@RequestParam(defaultValue = "") String direction, @RequestParam(defaultValue = "") String endpoint,
                         @RequestParam(defaultValue = "") String status,
@@ -70,7 +112,7 @@ public class PageController {
         if (page < 0 || endpoint.length() > 36 || !(direction.isEmpty() || Set.of("PUSH", "PULL").contains(direction))
                 || !(status.isEmpty() || STATES.contains(status)) || (since != null && until != null && until.isBefore(since)))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_FILTER");
-        model.addAttribute("services", console.services());
+        model.addAttribute("services", console.connections());
         model.addAttribute("states", new java.util.TreeSet<>(STATES));
         model.addAllAttributes(Map.of("direction", direction, "endpoint", endpoint, "status", status,
                 "since", since == null ? "" : since.toString(), "until", until == null ? "" : until.toString()));

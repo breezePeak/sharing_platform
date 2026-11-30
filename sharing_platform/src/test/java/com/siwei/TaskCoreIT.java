@@ -47,6 +47,7 @@ class TaskCoreIT {
     private static final AtomicInteger blockedStarted = new AtomicInteger();
     private static volatile CountDownLatch blockRelease = new CountDownLatch(0);
     private static final List<String> payloads = new CopyOnWriteArrayList<>();
+    private static final List<String> xmlCallbacks = new CopyOnWriteArrayList<>();
     private static volatile boolean wrongAck;
     private static final Set<String> ackFaults = ConcurrentHashMap.newKeySet();
     private static volatile CountDownLatch releaseAck = new CountDownLatch(0);
@@ -86,6 +87,15 @@ class TaskCoreIT {
                     try (var out = exchange.getResponseBody()) { out.write(bytes); }
                 }
             });
+            for (String path : List.of("/restful/cloudyingyong/doAsk", "/restful/cloudyingyong/doComplete")) {
+                receiver.createContext(path, exchange -> {
+                    try {
+                        xmlCallbacks.add(exchange.getRequestURI().getPath() + " " + exchange.getRequestHeaders().getFirst("Content-Type")
+                                + " " + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                        exchange.sendResponseHeaders(204, -1);
+                    } finally { exchange.close(); }
+                });
+            }
             receiver.start();
         } catch (java.io.IOException e) { throw new IllegalStateException(e); }
         return receiver.getAddress().getPort();
@@ -95,14 +105,14 @@ class TaskCoreIT {
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
-        p.add("platform.transfers.callers.test.token", () -> "test-secret");
         p.add("platform.transfers.callers.test.endpoint-ids[0]", () -> ENDPOINT);
         p.add("platform.transfers.callers.test.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
-        p.add("platform.transfers.callers.test.xml-routes.weather", () -> ENDPOINT);
-        p.add("platform.transfers.callers.outsider.token", () -> "other-secret");
+        p.add("platform.transfers.callers.test.xml-feedback-url", () -> "http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doAsk");
+        p.add("platform.transfers.callers.test.xml-completion-url", () -> "http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doComplete");
+        p.add("platform.transfers.callers.test.routes.weather.endpoint-id", () -> ENDPOINT);
+        p.add("platform.transfers.callers.test.routes.weather.source-root", () -> "local");
+        p.add("platform.transfers.callers.test.routes.weather.target-root", () -> "output");
         p.add("platform.transfers.callers.outsider.endpoint-ids[0]", () -> OUTSIDER_ENDPOINT);
-        p.add("platform.endpoints.master-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
-        p.add("platform.transfers.provisional-xml-enabled", () -> true);
         p.add("platform.transfers.push-enabled", () -> false);
         p.add("platform.endpoints.local-roots.local", () -> System.getProperty("java.io.tmpdir"));
     }
@@ -129,7 +139,8 @@ class TaskCoreIT {
                         }
                     }
                     if (task.taskId.equals("capacity-failure")) throw new IllegalStateException("INJECTED_FAILURE");
-                    if ((task.taskId.equals("precheck") || task.taskId.equals("ack-rollback")) && task.phase.equals("ACCEPTED"))
+                    if ((task.entryType.equals("XML") || task.taskId.equals("precheck") || task.taskId.equals("ack-rollback"))
+                            && task.phase.equals("ACCEPTED"))
                         return new Result("WAITING_FEEDBACK", "PRECHECK", null, null);
                     return new Result("SUCCEEDED", "COMPLETE", null, null);
                 }
@@ -159,10 +170,11 @@ class TaskCoreIT {
     }
 
     private static String xmlRequest(String taskId, String productId) {
-        return "<taskNotice><taskId>" + taskId + "</taskId><type>weather</type><sourceRoot>local</sourceRoot>"
-                + "<targetPath>output</targetPath><fileCount>1</fileCount><ProductList><product>"
-                + "<productId>" + productId + "</productId><productPath>p</productPath><productName></productName>"
-                + "</product></ProductList></taskNotice>";
+        return "<root><taskId>" + taskId + "</taskId><type>weather</type><fileCount>1</fileCount>"
+                + "<satellite>GF7</satellite><orbitId>12</orbitId><sensorId>CCD</sensorId>"
+                + "<createTime>2020-05-17 16:52:32</createTime><rtaskId>req-1</rtaskId><productList><product>"
+                + "<productId>" + productId + "</productId><productName>测试产品</productName><productPath>p</productPath>"
+                + "</product></productList></root>";
     }
 
     @Test void concurrentIdempotencyAndConflictsStayInOneTask() throws Exception {
@@ -202,7 +214,7 @@ class TaskCoreIT {
                 body.replace("\"targetPath\":\"output\"", "\"targetPath\":\"elsewhere\"")
         };
         for (String replay : changed) {
-            mvc.perform(post("/api/transfers/tasks").header("Authorization", "Bearer test-secret")
+            mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "test")
                     .contentType("application/json").content(replay)).andExpect(status().isConflict());
         }
         assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='four-conflicts'", Integer.class)).isEqualTo(1);
@@ -275,16 +287,23 @@ class TaskCoreIT {
         } finally { ackFaults.remove(taskName); releaseAck.countDown(); }
     }
 
-    @Test void authenticationAndQueryScopeAreEnforced() throws Exception {
-        mvc.perform(post("/api/transfers/tasks").contentType("application/json").content(request("unauth")))
-                .andExpect(status().isUnauthorized());
-        mvc.perform(get("/api/transfers/tasks/" + UUID.randomUUID()).header("Authorization", "Bearer test-secret"))
+    @Test void configuredCallerSelectsEndpointAndQueryScope() throws Exception {
+        mvc.perform(post("/api/transfers/tasks").contentType("application/json").content(request("no-caller")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_REQUIRED"));
+        mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "outsider")
+                .contentType("application/json").content(request("wrong-endpoint")))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ENDPOINT_FORBIDDEN"));
+        mvc.perform(get("/api/transfers/tasks/" + UUID.randomUUID()).header("X-Caller-Id", "test"))
                 .andExpect(status().isNotFound());
         String body = request("private");
         var accepted = service.accept("test", service.parseJson(body), body, "JSON");
-        mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId).header("Authorization", "Bearer other-secret"))
+        mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId).header("X-Caller-Id", "outsider"))
                 .andExpect(status().isNotFound());
-        assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='unauth'", Integer.class)).isZero();
+        mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId).header("X-Caller-Id", "test"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId + "/files").header("X-Caller-Id", "test"))
+                .andExpect(status().isOk());
+        assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='no-caller'", Integer.class)).isZero();
     }
 
     @Test void requestLimitPrecedesBodyBindingForLengthAndChunked() throws Exception {
@@ -292,30 +311,30 @@ class TaskCoreIT {
         assertThat(realPost(request("normal-http"), false, true)).isEqualTo(202);
         assertThat(realPost(huge, false, true)).isEqualTo(413);
         assertThat(realPost(huge, true, true)).isEqualTo(413);
-        assertThat(realPost(huge, true, false)).isEqualTo(401);
+        assertThat(realPost(huge, true, false)).isEqualTo(400);
         var chunked = new org.springframework.mock.web.MockHttpServletRequest() {
             @Override public long getContentLengthLong() { return -1; }
         };
         chunked.setContent(huge.getBytes(StandardCharsets.UTF_8));
         chunked.addHeader("Transfer-Encoding", "chunked");
-        assertThatThrownBy(() -> controller.create("Bearer test-secret", chunked))
+        assertThatThrownBy(() -> controller.create("test", chunked))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
                 .satisfies(error -> assertThat(((org.springframework.web.server.ResponseStatusException) error).getStatus())
                         .isEqualTo(org.springframework.http.HttpStatus.PAYLOAD_TOO_LARGE));
         mvc.perform(post("/api/transfers/tasks").contentType("application/json").content(huge))
-                .andExpect(status().isUnauthorized());
+                .andExpect(status().isBadRequest());
         assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='too-large'", Integer.class)).isZero();
     }
 
-    private int realPost(String body, boolean chunked, boolean authenticated) throws Exception {
-        return realPost(body, chunked, authenticated, false);
+    private int realPost(String body, boolean chunked, boolean includeCaller) throws Exception {
+        return realPost(body, chunked, includeCaller, false);
     }
-    private int realPost(String body, boolean chunked, boolean authenticated, boolean xml) throws Exception {
+    private int realPost(String body, boolean chunked, boolean includeCaller, boolean xml) throws Exception {
         var connection = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:" + httpPort
-                + (xml ? "/api/legacy/task-notices" : "/api/transfers/tasks")).openConnection();
+                + "/api/transfers/tasks").openConnection();
         connection.setRequestMethod("POST"); connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", xml ? "application/xml" : "application/json");
-        if (authenticated) connection.setRequestProperty("Authorization", "Bearer test-secret");
+        if (includeCaller) connection.setRequestProperty("X-Caller-Id", "test");
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         if (chunked) connection.setChunkedStreamingMode(1024); else connection.setFixedLengthStreamingMode(bytes.length);
         try {
@@ -324,23 +343,20 @@ class TaskCoreIT {
         } finally { connection.disconnect(); }
     }
 
-    @Test void equivalentXmlAndJsonReuseOneTaskAndXxeDoesNotReachDatabase() {
+    @Test void xmlCannotReuseAJsonTaskWithDifferentCallbacksAndXxeDoesNotReachDatabase() {
         String productId = "12345678901234567890123456789012";
         String body = request("cross-format").replace("\"sourceRoot\"", "\"sourceCode\":\"weather\",\"sourceRoot\"")
                 .replace("\"productId\":\"p\"", "\"productId\":\"" + productId + "\"");
-        var first = service.accept("test", service.parseJson(body), body, "JSON");
-        String xml = "<taskNotice><taskId>cross-format</taskId><type>weather</type><sourceRoot>local</sourceRoot>"
-                + "<targetPath>output</targetPath><fileCount>1</fileCount><ProductList><product>"
-                + "<productId>" + productId + "</productId><productPath>p</productPath><productName></productName>"
-                + "</product></ProductList></taskNotice>";
-        var repeat = service.accept("test", service.parseXml(xml), xml, "XML");
-        assertThat(repeat.reused).isTrue(); assertThat(repeat.taskRecordId).isEqualTo(first.taskRecordId);
-        assertThatThrownBy(() -> service.parseXml("<!DOCTYPE taskNotice [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]>" + xml))
+        service.accept("test", service.parseJson(body), body, "JSON");
+        String xml = xmlRequest("cross-format", productId);
+        assertThatThrownBy(() -> service.accept("test", service.parseXml(xml), xml, "XML"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class).hasMessageContaining("TASK_ID_CONFLICT");
+        assertThatThrownBy(() -> service.parseXml("<!DOCTYPE root [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]>" + xml))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
         assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='cross-format'", Integer.class)).isEqualTo(1);
     }
 
-    @Test void xmlProductIdsMustBeExactly32AndReverseCrossFormatReuses() {
+    @Test void xmlProductIdsMustBeExactly32AndReplayReusesTheSameXmlTask() {
         String id32 = "12345678901234567890123456789012";
         assertThatThrownBy(() -> service.parseXml(xmlRequest("xml-31", id32.substring(1))))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
@@ -350,9 +366,11 @@ class TaskCoreIT {
         var first = service.accept("test", service.parseXml(xml), xml, "XML");
         String json = request("xml-first").replace("\"sourceRoot\"", "\"sourceCode\":\"weather\",\"sourceRoot\"")
                 .replace("\"productId\":\"p\"", "\"productId\":\"" + id32 + "\"");
-        assertThat(service.accept("test", service.parseJson(json), json, "JSON").taskRecordId).isEqualTo(first.taskRecordId);
+        assertThatThrownBy(() -> service.accept("test", service.parseJson(json), json, "JSON"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class).hasMessageContaining("TASK_ID_CONFLICT");
+        assertThat(service.accept("test", service.parseXml(xml), xml, "XML").taskRecordId).isEqualTo(first.taskRecordId);
         String duplicate = xml.replace("<fileCount>1</fileCount>", "<fileCount>2</fileCount>")
-                .replace("</ProductList>", "<product><productId>" + id32 + "</productId><productPath>other</productPath></product></ProductList>");
+                .replace("</productList>", "<product><productId>" + id32 + "</productId><productName>其他</productName><productPath>other</productPath></product></productList>");
         assertThatThrownBy(() -> service.accept("test", service.parseXml(duplicate), duplicate, "XML"))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
         assertThat(db.queryForObject("SELECT count(*) FROM transfer_product WHERE task_id=?", Integer.class, first.taskRecordId)).isEqualTo(1);
@@ -362,7 +380,7 @@ class TaskCoreIT {
         String id32 = "12345678901234567890123456789012";
         String xml = xmlRequest("xml-complex", id32);
         String deep = xml.replace(id32, "<x>".repeat(17) + id32 + "</x>".repeat(17));
-        String many = xml.replace("</taskNotice>", "<!---->".repeat(4100) + "</taskNotice>");
+        String many = xml.replace("</root>", "<!---->".repeat(4100) + "</root>");
         assertThat(deep.getBytes(StandardCharsets.UTF_8).length).isLessThan(32768);
         assertThat(many.getBytes(StandardCharsets.UTF_8).length).isLessThan(32768);
         assertThat(realPost(deep, false, true, true)).isEqualTo(400);
@@ -374,12 +392,40 @@ class TaskCoreIT {
         String xml = xmlRequest("route-stable", "12345678901234567890123456789012");
         var first = service.accept("test", service.parseXml(xml), xml, "XML");
         TransferSettings.Caller caller = transferSettings.getCallers().get("test");
+        var routes = caller.getRoutes();
         try {
-            caller.setXmlRoutes(Map.of("weather", OUTSIDER_ENDPOINT));
+            caller.setRoutes(Map.of());
+            caller.setXmlCompletionUrl(null);
             var replay = service.accept("test", service.parseXml(xml), xml, "XML");
             assertThat(replay.reused).isTrue();
             assertThat(replay.taskRecordId).isEqualTo(first.taskRecordId);
-        } finally { caller.setXmlRoutes(Map.of("weather", ENDPOINT)); }
+        } finally {
+            caller.setRoutes(routes);
+            caller.setXmlCompletionUrl("http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doComplete");
+        }
+    }
+
+    @Test void schedulerXmlUsesBothDocumentEndpointsAndAcceptsEmptyHttpAcknowledgments() throws Exception {
+        String productId = "e52ffd79-7c58-48c8-a6f5-a9334c0261de";
+        String xml = xmlRequest("scheduler-xml", productId).replace("<fileCount>1</fileCount>", "<fileCount>2</fileCount>")
+                .replace("</productList>", "<product><productId>" + productId + "</productId>"
+                        + "<productName>测试产品</productName><productPath>p</productPath></product></productList>");
+        var accepted = mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "test").contentType("application/xml").content(xml))
+                .andExpect(status().isAccepted()).andExpect(content().string("")).andReturn();
+        await(() -> db.queryForObject("SELECT count(*) FROM transfer_notification n JOIN transfer_task t ON n.task_id=t.id "
+                + "WHERE t.external_task_id='scheduler-xml' AND n.status='ACKED' AND n.ack='HTTP 204'", Integer.class) == 2);
+        String id = db.queryForObject("SELECT id FROM transfer_task WHERE external_task_id='scheduler-xml'", String.class);
+        assertThat(accepted.getResponse().getHeader("Location")).isEqualTo("/api/transfers/tasks/" + id);
+        mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "test").contentType("application/xml").content(xml))
+                .andExpect(status().isOk()).andExpect(header().string("Location", "/api/transfers/tasks/" + id));
+        String declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+        assertThat(xmlCallbacks).contains("/restful/cloudyingyong/doAsk application/xml " + declaration
+                + "<root><taskId>scheduler-xml</taskId><type>weather</type><result>0</result><rejectrason></rejectrason></root>");
+        String product = "<product><productId>" + productId + "</productId><productName>测试产品</productName>"
+                + "<productPath>output/weather/" + id + "/" + productId + "</productPath><status>0</status><reason></reason></product>";
+        assertThat(xmlCallbacks).contains("/restful/cloudyingyong/doComplete application/xml " + declaration
+                + "<root><taskId>scheduler-xml</taskId><type>weather</type><status>0</status><ProductList>"
+                + product + product + "</ProductList></root>");
     }
 
     @Test void precheckAckResumesTheSameTaskAndKeepsBothNotifications() throws Exception {

@@ -1,7 +1,7 @@
 package com.siwei;
 
 import com.siwei.endpoint.CredentialCipher;
-import com.siwei.endpoint.EndpointSettings;
+import com.siwei.config.DatabaseProperties;
 import java.net.URI;
 import java.nio.file.*;
 import java.sql.*;
@@ -28,10 +28,8 @@ class ReleaseBackupIT {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String schema = "receipt_backup_" + suffix, restored = "restore_" + suffix + "_test";
         String endpoint = UUID.randomUUID().toString(), revision = UUID.randomUUID().toString(), task = UUID.randomUUID().toString();
-        var settings = new EndpointSettings();
-        byte[] testKey = new byte[32]; new java.security.SecureRandom().nextBytes(testKey);
-        settings.setMasterKey(Base64.getEncoder().encodeToString(testKey));
-        String encrypted = new CredentialCipher(settings).encrypt("test-only-secret", revision);
+        var cipher = new CredentialCipher(new DatabaseProperties(url, user, password));
+        String encrypted = cipher.encrypt("test-only-secret", revision);
         String restoredUrl = url.substring(0, url.lastIndexOf('/') + 1) + restored;
         Path files = Files.createDirectory(root.resolve("delivery"));
         Files.writeString(files.resolve("data.bin"), "retained business file");
@@ -47,7 +45,7 @@ class ReleaseBackupIT {
                     insert.setString(1, endpoint); insert.executeUpdate();
                 }
                 try (PreparedStatement insert = database.prepareStatement("INSERT INTO endpoint_revision(id,endpoint_id,revision,name,protocol,host,port,"
-                        + "username,auth,secret,timeout_seconds,concurrency,passive,isolated_ftp_root,created_at) "
+                        + "username,auth,password_secret,timeout_seconds,concurrency,passive,isolated_ftp_root,created_at) "
                         + "VALUES (?,?,1,'Backup test','FTP','127.0.0.1',21,'tester','PASSWORD',?,3,1,true,true,now())")) {
                     insert.setString(1, revision); insert.setString(2, endpoint); insert.setString(3, encrypted); insert.executeUpdate();
                 }
@@ -61,7 +59,7 @@ class ReleaseBackupIT {
                 run(cluster, user, password, "pg_restore", restored, "--exit-on-error", "--no-owner", archive.toString());
                 try (Connection clone = DriverManager.getConnection(restoredUrl, user, password)) {
                     clone.setSchema(schema);
-                    try (PreparedStatement select = clone.prepareStatement("SELECT t.status,t.acceptance_status,r.id,r.secret FROM transfer_task t "
+                    try (PreparedStatement select = clone.prepareStatement("SELECT t.status,t.acceptance_status,r.id,r.password_secret FROM transfer_task t "
                             + "JOIN endpoint_revision r ON r.id=t.endpoint_revision_id WHERE t.id=?")) {
                         select.setString(1, task);
                         try (ResultSet row = select.executeQuery()) {
@@ -73,7 +71,7 @@ class ReleaseBackupIT {
                             var restoredRevision = new com.siwei.endpoint.EndpointRevision();
                             restoredRevision.id = revision;
                             org.springframework.test.util.ReflectionTestUtils.setField(restoredRevision, "secret", row.getString(4));
-                            assertThat(new CredentialCipher(settings).decrypt(restoredRevision)).isEqualTo("test-only-secret");
+                            assertThat(cipher.decrypt(restoredRevision)).isEqualTo("test-only-secret");
                         }
                     }
                     for (String name : List.of("data.bin", ".sharing-complete"))

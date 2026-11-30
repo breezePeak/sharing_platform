@@ -11,6 +11,7 @@ import org.springframework.web.servlet.ModelAndView;
 @Controller
 @RequestMapping("/config/listeners")
 public class PullListenerController {
+    private static final String DEFAULT_PERIOD_SECONDS = "30";
     private final PullListenerService listeners;
     private final ConsoleOperations operations;
 
@@ -25,25 +26,32 @@ public class PullListenerController {
     String nonce() { return java.util.UUID.randomUUID().toString(); }
 
     @GetMapping
-    String list(Model model) {
-        model.addAttribute("listeners", listeners.list());
-        return "config/listeners";
+    String list() {
+        return "redirect:/config/routes#pull-config";
     }
 
     @GetMapping({"/new", "/{id}"})
-    String form(@PathVariable(required = false) String id, Model model) {
+    String form(@PathVariable(required = false) String id, @RequestParam(required = false) String sourceId, Model model) {
         model.addAttribute("listener", id == null ? null : listeners.form(id));
-        model.addAttribute("sources", listeners.sourceIds());
+        var sources = listeners.sourceDetails();
+        model.addAttribute("sourceDetails", sources);
+        model.addAttribute("defaultPeriod", DEFAULT_PERIOD_SECONDS);
+        if (id == null && sourceId != null) for (var source : sources) {
+            if (!sourceId.equals(source.get("id"))) continue;
+            model.addAttribute("selectedSource", sourceId);
+            model.addAttribute("selectedPath", source.get("sourcePath"));
+            break;
+        }
         return "config/listener-edit";
     }
 
     @PostMapping({"", "/{id}"})
     String save(@PathVariable(required = false) String id, @RequestParam(defaultValue = "0") int editVersion,
                 @RequestParam String name, @RequestParam String sourceId, @RequestParam String sourcePath,
-                @RequestParam(defaultValue = "60") int period, @RequestParam String mode,
+                @RequestParam(defaultValue = DEFAULT_PERIOD_SECONDS) int period, @RequestParam String mode,
                 @RequestParam(defaultValue = "false") boolean inherit) {
         listeners.save(id, editVersion, name, sourceId, sourcePath, period, mode, inherit);
-        return "redirect:/config/listeners";
+        return "redirect:/config/routes#pull-config";
     }
 
     @PostMapping("/{id}/toggle")
@@ -55,7 +63,7 @@ public class PullListenerController {
                     listeners.toggle(id, editVersion);
                     return enabled ? "DISABLED" : "ENABLED";
                 });
-        return "redirect:/config/listeners";
+        return "redirect:/config/routes#pull-config";
     }
 
     @PostMapping("/{id}/run")
@@ -103,6 +111,12 @@ public class PullListenerController {
             case "ENGINE_NOT_READY":
                 message = "当前部署已关闭新拉取任务受理。";
                 break;
+            case "PULL_CENTER_NOT_CONFIGURED":
+                message = "请先在路由配置顶部补齐中心平台的预检和完成回调。";
+                break;
+            case "ROOT_REQUIRES_DIRECTORY_SCAN":
+                message = "扫描连接读取根时，请将来源的扫描深度设为 1 到 8 层，或选择包含子目录。";
+                break;
             default:
                 message = "监听或来源配置无效。请检查来源、目录、扫描周期与初始化方式。";
         }
@@ -110,6 +124,7 @@ public class PullListenerController {
         view.setStatus(error.getStatus());
         view.addObject("status", error.getRawStatusCode());
         view.addObject("safeMessage", message);
+        view.addObject("ui", ConsoleFormat.INSTANCE);
         return view;
     }
 }

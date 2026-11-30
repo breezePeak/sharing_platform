@@ -14,13 +14,12 @@ import static org.assertj.core.api.Assertions.*;
 
 class FtpCancellationTest {
     private RemoteFileClient client(StreamingFtpServer server, boolean passive) throws IOException {
-        EndpointSettings settings = new EndpointSettings(); settings.setMasterKey(Base64.getEncoder().encodeToString(new byte[32]));
-        CredentialCipher cipher = new CredentialCipher(settings);
+        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
         EndpointRevision r = new EndpointRevision(); r.id = UUID.randomUUID().toString(); r.protocol = EndpointRevision.Protocol.FTP;
         r.host = "127.0.0.1"; r.port = server.port(); r.username = "tester"; r.auth = EndpointRevision.Auth.PASSWORD;
         r.secret = cipher.encrypt("test-only", r.id); r.readRoot = "/"; r.writeRoot = "/";
         r.timeoutSeconds = 5; r.passive = passive; r.isolatedFtpRoot = true;
-        return new RemoteFileClientFactory(cipher, settings).connect(r);
+        return new RemoteFileClientFactory(cipher).connect(r);
     }
 
     @ParameterizedTest @ValueSource(booleans = {true, false})

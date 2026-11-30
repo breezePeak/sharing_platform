@@ -17,17 +17,22 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
+@AutoConfigureMockMvc
 @ActiveProfiles("test")
 @DirtiesContext
 class PushIT {
@@ -58,6 +63,14 @@ class PushIT {
                 exchange.sendResponseHeaders(200, ack.length);
                 try (var out = exchange.getResponseBody()) { out.write(ack); }
             });
+            for (String path : List.of("/doAsk", "/doComplete")) {
+                receiver.createContext(path, exchange -> {
+                    try {
+                        exchange.getRequestBody().readAllBytes();
+                        exchange.sendResponseHeaders(204, -1);
+                    } finally { exchange.close(); }
+                });
+            }
             receiver.start();
         } catch (java.io.IOException error) { throw new IllegalStateException(error); }
         return receiver.getAddress().getPort();
@@ -67,10 +80,10 @@ class PushIT {
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
-        p.add("platform.endpoints.master-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
         p.add("platform.endpoints.local-roots.source", () -> SOURCE.toString());
-        p.add("platform.transfers.callers.push.token", () -> "push-test-token");
         p.add("platform.transfers.callers.push.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
+        p.add("platform.transfers.callers.push.xml-feedback-url", () -> "http://127.0.0.1:" + receiverPort() + "/doAsk");
+        p.add("platform.transfers.callers.push.xml-completion-url", () -> "http://127.0.0.1:" + receiverPort() + "/doComplete");
     }
 
     @Autowired EndpointService endpoints;
@@ -82,6 +95,7 @@ class PushIT {
     @Autowired TaskWorker worker;
     @Autowired NotificationDispatcher notifications;
     @Autowired TransferSettings transferSettings;
+    @Autowired MockMvc mvc;
     @Autowired RemoteFileClientFactory clients;
     @Autowired ObjectMapper json;
     @Autowired PushStore store;
@@ -290,6 +304,48 @@ class PushIT {
         }
     }
 
+    @Test void pushEndpointChoicesFollowCallerAndRoute() throws Exception {
+        var form = new EndpointForm();
+        form.name = "测试推送连接"; form.host = "127.0.0.1"; form.username = "tester";
+        form.password = "fixture-only"; form.isolatedFtpRoot = true;
+        form.readRoot = "/in"; form.writeRoot = "/out"; form.probeDirectory = "probe"; form.localSourceRef = "source";
+        String destination = endpoints.save(null, form);
+        endpoints.save(null, form);
+        form.enabled = false;
+        String disabled = endpoints.save(null, form);
+        form.enabled = true; form.localSourceRef = null;
+        String routeOnly = endpoints.save(null, form);
+        form.localSourceRef = "source"; form.probeDirectory = null;
+        String noProbe = endpoints.save(null, form);
+        form.writeRoot = null;
+        String readOnly = endpoints.save(null, form);
+
+        var caller = transferSettings.getCallers().get("push");
+        var allowed = Set.of(destination, disabled, routeOnly, noProbe, readOnly);
+        var previousEndpointIds = caller.getEndpointIds();
+        caller.setEndpointIds(allowed);
+        var route = new TransferSettings.Route();
+        route.setEndpointId(routeOnly); route.setSourceRoot("source"); route.setTargetRoot("deliver");
+        caller.getRoutes().put("choices-test", route);
+        try {
+            var result = mvc.perform(get("/api/transfers/push-endpoints")).andExpect(status().isOk()).andReturn();
+            var options = json.readTree(result.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+            assertThat(options).isEqualTo(json.valueToTree(Map.of("endpoints", List.of(Map.of(
+                    "endpointId", destination, "name", "测试推送连接", "protocol", "FTP", "sourceRoot", "source")))));
+            mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "choices-test").header("X-Caller-Id", "push"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints.length()").value(1))
+                    .andExpect(jsonPath("$.endpoints[0].endpointId").value(routeOnly));
+            route.setEnabled(false);
+            mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "choices-test"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints").isEmpty());
+            mvc.perform(get("/api/transfers/push-endpoints").header("X-Caller-Id", "unknown"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_NOT_CONFIGURED"));
+        } finally {
+            caller.setEndpointIds(previousEndpointIds);
+            caller.getRoutes().remove("choices-test");
+        }
+    }
+
     @Test void precheckAckGatesRealPushAndCompletionIsAcknowledged() throws Exception {
         Path product = SOURCE.resolve("workflow"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "workflow payload");
@@ -302,37 +358,136 @@ class PushIT {
                     + "\"products\":[{\"productId\":\"p1\",\"productPath\":\"workflow\"}]}";
             refusePrecheckAck.set(true);
             refuseCompleteAck.set(true);
-            var accepted = tasks.accept("push", tasks.parseJson(request), request, "JSON");
-            await(() -> "RETRY_WAIT".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", String.class, accepted.taskRecordId)));
-            assertThat(Files.exists(remoteRoot.resolve("deliver/weather/" + accepted.taskRecordId))).isFalse();
+            var response = mvc.perform(post("/api/transfers/tasks").contentType("application/json").content(request))
+                    .andExpect(status().isAccepted()).andReturn().getResponse();
+            String taskId = json.readTree(response.getContentAsString()).path("taskRecordId").asText();
+            await(() -> "RETRY_WAIT".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", String.class, taskId)));
+            assertThat(Files.exists(remoteRoot.resolve("deliver/weather/" + taskId))).isFalse();
             refusePrecheckAck.set(false);
-            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='PRECHECK'", accepted.taskRecordId);
+            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='PRECHECK'", taskId);
             await(() -> {
                 notifications.poll(); worker.poll();
-                return "ACKED".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", String.class, accepted.taskRecordId));
+                return "ACKED".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", String.class, taskId));
             });
             await(() -> {
                 worker.poll(); notifications.poll();
-                return "RETRY_WAIT".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, accepted.taskRecordId));
+                return "RETRY_WAIT".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, taskId));
             });
-            Path deliveredFile = remoteRoot.resolve("deliver/weather/" + accepted.taskRecordId + "/p1/a.bin");
+            Path deliveredFile = remoteRoot.resolve("deliver/weather/" + taskId + "/p1/a.bin");
             var modified = Files.getLastModifiedTime(deliveredFile);
-            assertThat(tasks.get("push", accepted.taskRecordId).phase).isEqualTo("NOTIFYING");
+            assertThat(tasks.get("push", taskId).phase).isEqualTo("NOTIFYING");
             refuseCompleteAck.set(false);
-            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='COMPLETE'", accepted.taskRecordId);
+            db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=? AND stage='COMPLETE'", taskId);
             await(() -> {
                 notifications.poll();
-                return "ACKED".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, accepted.taskRecordId));
+                return "ACKED".equals(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, taskId));
             });
             assertThat(Files.getLastModifiedTime(deliveredFile)).isEqualTo(modified);
-            assertThat(tasks.get("push", accepted.taskRecordId).executionStatus).isEqualTo("SUCCEEDED");
-            assertThat(tasks.get("push", accepted.taskRecordId).phase).isEqualTo("COMPLETE");
-            assertThat(tasks.get("push", accepted.taskRecordId).verifiedBytes).isEqualTo((long) "workflow payload".length());
-            assertThat(Files.readString(remoteRoot.resolve("deliver/weather/" + accepted.taskRecordId + "/p1/a.bin"))).isEqualTo("workflow payload");
-            assertThat(db.queryForObject("SELECT payload FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, accepted.taskRecordId))
-                    .contains("deliver/weather/" + accepted.taskRecordId + "/p1", "\"fileCount\":1");
-            assertThat(tasks.files("push", accepted.taskRecordId, 0, 50).get("manifestFrozen")).isEqualTo(true);
+            mvc.perform(get("/api/transfers/tasks/" + taskId)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.executionStatus").value("SUCCEEDED")).andExpect(jsonPath("$.phase").value("COMPLETE"))
+                    .andExpect(jsonPath("$.verifiedBytes").value("workflow payload".length()));
+            assertThat(Files.readString(deliveredFile)).isEqualTo("workflow payload");
+            assertThat(db.queryForObject("SELECT payload FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, taskId))
+                    .contains("deliver/weather/" + taskId + "/p1", "\"fileCount\":1");
+            mvc.perform(get("/api/transfers/tasks/" + taskId + "/files")).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.manifestFrozen").value(true));
         } finally { refusePrecheckAck.set(false); refuseCompleteAck.set(false); }
+    }
+
+    @Test void schedulerXmlPublishesRepeatedProductOnceAndCompletesEveryOriginalEntry() throws Exception {
+        String productId = "e52ffd79-7c58-48c8-a6f5-a9334c0261de";
+        Path source = Files.createDirectories(SOURCE.resolve("xml-product"));
+        Files.writeString(source.resolve("data.bin"), "scheduler data");
+        try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
+            String legacyEndpoint = endpoints.save(null, form);
+            form.writeRoot = null; form.probeDirectory = null;
+            String endpoint = endpoints.save(null, form);
+            Files.createDirectories(remoteRoot.resolve("deliver"));
+            TransferSettings.Caller caller = transferSettings.getCallers().get("push");
+            String originalFeedback = caller.getXmlFeedbackUrl(), originalCompletion = caller.getXmlCompletionUrl();
+            caller.setXmlFeedbackUrl(java.net.URI.create(originalFeedback).resolve("/old-feedback?signature=callback-fixture").toString());
+            caller.setXmlCompletionUrl(java.net.URI.create(originalCompletion).resolve("/old-completion").toString());
+            TransferSettings.Route route = new TransferSettings.Route();
+            route.setEndpointId(legacyEndpoint); route.setSourceRoot("source"); route.setTargetRoot("legacy-deliver");
+            caller.getEndpointIds().add(legacyEndpoint);
+            caller.getEndpointIds().add(endpoint);
+            caller.getRoutes().put("P6D-01", route);
+            try {
+                String pushPage = mvc.perform(get("/config/routes")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+                String displayedFeedback = java.net.URI.create(originalFeedback).resolve("/old-feedback").toString();
+                assertThat(pushPage).contains("回调地址", "JSON 接口推送回调", "目标连接", "/legacy-deliver",
+                        displayedFeedback, caller.getXmlCompletionUrl(), caller.getNotificationUrl(), "class=\"cell-inline-sub num\"")
+                        .doesNotContain("写入探测目录", "callback-fixture");
+                var callbackPage = mvc.perform(get("/config/push/callbacks/edit").param("caller", "push"))
+                        .andExpect(status().isOk())
+                        .andExpect(content().string(org.hamcrest.Matchers.containsString("href=\"/config/routes#callbacks\""))).andReturn();
+                assertThat(callbackPage.getResponse().getContentAsString()).contains("value=\"" + displayedFeedback + "\"")
+                        .doesNotContain("callback-fixture");
+                var callbackSession = (org.springframework.mock.web.MockHttpSession) callbackPage.getRequest().getSession(false);
+                String callbackCsrf = (String) callbackSession.getAttribute("endpointCsrf");
+                mvc.perform(post("/config/push/callbacks").session(callbackSession).param("_csrf", callbackCsrf)
+                        .param("caller", "push").param("callbackVersion", "0").param("feedbackPath", "http://other-host/doAsk"))
+                        .andExpect(status().isBadRequest());
+                mvc.perform(post("/config/push/callbacks").session(callbackSession).param("_csrf", callbackCsrf)
+                        .param("caller", "push").param("callbackVersion", "0").param("feedbackPath", originalFeedback)
+                        .param("completionPath", originalCompletion)).andExpect(redirectedUrl("/config/routes#callbacks"));
+                mvc.perform(get("/config/routes")).andExpect(content().string(org.hamcrest.Matchers.containsString(originalFeedback)));
+                var page = mvc.perform(get("/config/push/routes/edit").param("caller", "push").param("type", "P6D-01"))
+                        .andExpect(status().isOk())
+                        .andExpect(content().string(org.hamcrest.Matchers.containsString("href=\"/config/routes#push-config\""))).andReturn();
+                var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
+                mvc.perform(post("/config/push/routes").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
+                        .param("caller", "push").param("type", "P6D-01").param("endpointId", endpoint)
+                        .param("sourceRoot", "source").param("targetRoot", "/deliver").param("enabled", "true")
+                        .param("editing", "true").param("editVersion", "0")).andExpect(redirectedUrl("/config/routes#push-config"));
+                mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "P6D-01"))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints[0].endpointId").value(endpoint));
+                String entry = "<product><productId>" + productId + "</productId>"
+                        + "<productName>样例产品</productName><productPath>xml-product</productPath></product>";
+                String xml = "<root><taskId>scheduler-push</taskId><type>P6D-01</type><fileCount>2</fileCount>"
+                        + "<createTime>2020-05-17 16:52:32</createTime><productList>" + entry + entry + "</productList></root>";
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml))
+                        .andExpect(status().isAccepted());
+                String id = db.queryForObject("SELECT id FROM transfer_task WHERE external_task_id='scheduler-push'", String.class);
+                await(() -> "COMPLETE".equals(tasks.get("push", id).phase));
+                Task finished = tasks.get("push", id);
+                assertThat(finished.executionStatus).isEqualTo("SUCCEEDED");
+                assertThat(finished.routeVersion).isEqualTo("web-1");
+                assertThat(finished.endpointId).isEqualTo(endpoint);
+                assertThat(finished.totalFiles).isEqualTo(1);
+                assertThat(finished.products).hasSize(2);
+                Path delivery = remoteRoot.resolve("deliver/P6D-01/" + id);
+                assertThat(Files.readString(delivery.resolve(productId + "/data.bin"))).isEqualTo("scheduler data");
+                assertThat(Files.isRegularFile(delivery.resolve("_READY"))).isTrue();
+                try (var entries = Files.list(remoteRoot.resolve("deliver"))) {
+                    assertThat(entries.anyMatch(p -> p.getFileName().toString().startsWith(".sharing-probe-"))).isFalse();
+                }
+                String completed = db.queryForObject("SELECT payload FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, id);
+                assertThat(completed).containsOnlyOnce("<ProductList>").doesNotContain("<fileCount>", "<createTime>");
+                assertThat(completed).contains("<productPath>deliver/P6D-01/" + id + "/" + productId);
+                assertThat(completed.split("<productId>" + productId + "</productId>", -1)).hasSize(3);
+                mvc.perform(post("/config/push/routes/archive").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
+                        .param("caller", "push").param("type", "P6D-01").param("editVersion", "1"))
+                        .andExpect(redirectedUrl("/config/routes#push-config"));
+                mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "P6D-01"))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints").isEmpty());
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml.replace("scheduler-push", "deleted-route-task")))
+                        .andExpect(status().isBadRequest());
+                assertThat(tasks.get("push", id).executionStatus).isEqualTo("SUCCEEDED");
+                mvc.perform(post("/config/push/routes").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
+                        .param("caller", "push").param("type", "P6D-01").param("endpointId", endpoint)
+                        .param("sourceRoot", "source").param("targetRoot", "/deliver").param("enabled", "true"))
+                        .andExpect(redirectedUrl("/config/routes#push-config"));
+            } finally {
+                db.update("DELETE FROM push_route WHERE caller_id='push' AND route_type='P6D-01'");
+                db.update("DELETE FROM push_callback WHERE caller_id='push'");
+                caller.setXmlFeedbackUrl(originalFeedback); caller.setXmlCompletionUrl(originalCompletion);
+                caller.getRoutes().remove("P6D-01");
+                caller.getEndpointIds().remove(legacyEndpoint);
+                caller.getEndpointIds().remove(endpoint);
+            }
+        }
     }
 
     @Test void rejectedPrecheckSendsOnlyPrecheckNotice() throws Exception {

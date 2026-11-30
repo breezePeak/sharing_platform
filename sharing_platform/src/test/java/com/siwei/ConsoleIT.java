@@ -1,10 +1,8 @@
 package com.siwei;
 
 import com.siwei.web.EndpointCsrfFilter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.sql.DriverManager;
-import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.*;
@@ -15,8 +13,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.mock.env.MockEnvironment;
-import org.springframework.mock.web.*;
+import org.springframework.mock.web.MockHttpSession;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
 import org.springframework.test.web.servlet.MockMvc;
@@ -92,7 +89,28 @@ class ConsoleIT {
         mvc.perform(get("/tasks").param("endpoint", endpoint).param("status", "FAILED").param("direction", "PUSH"))
                 .andExpect(status().isOk()).andExpect(content().string(containsString(task)));
         mvc.perform(get("/tasks").param("status", "invalid")).andExpect(status().isBadRequest());
-        mvc.perform(get("/config/routes")).andExpect(status().isOk()).andExpect(content().string(containsString("来源与路由")));
+    }
+
+    @Test void routeConfigurationUsesTwoMenuEntriesAndThreeSections() throws Exception {
+        String page = mvc.perform(get("/config/routes")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        int groupStart = page.indexOf("资源配置</span>");
+        assertThat(groupStart).isNotNegative();
+        String group = page.substring(groupStart, page.indexOf("</div>", groupStart));
+        assertThat(group).contains("href=\"/config/endpoints\"", "连接管理", "href=\"/config/routes\"", "路由配置", "aria-current=\"page\"");
+        assertThat(group.split("class=\"nav-link", -1)).hasSize(3);
+        assertThat(page).contains("id=\"callbacks\"", "id=\"push-config\"", "id=\"pull-config\"",
+                "href=\"/config/routes/pull/new\"", "新增拉取配置");
+        assertThat(page).doesNotContain("管理拉取监听");
+        assertThat(page.indexOf("id=\"callbacks\"")).isLessThan(page.indexOf("id=\"push-config\""));
+        assertThat(page.indexOf("id=\"push-config\"")).isLessThan(page.indexOf("id=\"pull-config\""));
+        mvc.perform(get("/config/push")).andExpect(redirectedUrl("/config/routes#push-config"));
+        mvc.perform(get("/config/pull")).andExpect(redirectedUrl("/config/routes#pull-config"));
+        mvc.perform(get("/config/listeners")).andExpect(redirectedUrl("/config/routes#pull-config"));
+        String listenerPage = mvc.perform(get("/config/routes/pull/new")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("href=\"/config/routes#pull-config\"")))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(listenerPage).containsPattern("href=\"/config/routes\"\\s+aria-current=\"page\"");
     }
 
     @Test void showsPullAcceptanceAndPartialFailureAndAuditsSingleStatusCheckedOperations() throws Exception {
@@ -120,6 +138,7 @@ class ConsoleIT {
         mvc.perform(post(resend).session(session).param("nonce", nonce)).andExpect(status().isForbidden());
         for (int i = 0; i < 2; i++) mvc.perform(post(resend).session(session).param("_csrf", csrf).param("nonce", nonce)).andExpect(status().is3xxRedirection());
         assertThat(db.queryForObject("SELECT count(*) FROM console_operation WHERE object_id=? AND result='ACCEPTED'", Integer.class, notice)).isEqualTo(1);
+        assertThat(db.queryForObject("SELECT actor FROM console_operation WHERE object_id=?", String.class, notice)).isEqualTo("anonymous");
         assertThat(db.queryForObject("SELECT payload FROM transfer_notification WHERE id=?", String.class, notice)).isEqualTo("fixed");
         assertThat(db.queryForObject("SELECT status FROM transfer_task WHERE id=?", String.class, push)).isEqualTo("SUCCEEDED");
         db.update("UPDATE transfer_notification SET status='ACKED' WHERE id=?", notice);
@@ -135,40 +154,40 @@ class ConsoleIT {
         assertThat(db.queryForObject("SELECT status FROM transfer_task WHERE id=?", String.class, reconcile)).isEqualTo("RECONCILING");
         mvc.perform(post(recheck).session(session).param("_csrf", csrf).param("nonce", id())).andExpect(status().isConflict());
         assertThat(transferDb.claimTask(reconcile, id())).isEqualTo(1);
-        mvc.perform(get("/api/transfers/tasks/" + push)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/transfers/tasks/" + push)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("CALLER_NOT_CONFIGURED"));
     }
 
-    @Test void consoleAuthenticationProtectsPageAndRefreshRoutes() throws Exception {
-        var filter = new EndpointCsrfFilter("ops", "test-only-password", new MockEnvironment());
-        var noAuth = new MockHttpServletRequest("GET", "/tasks/sample/status");
-        var denied = new MockHttpServletResponse();
-        filter.doFilter(noAuth, denied, new MockFilterChain());
-        assertThat(denied.getStatus()).isEqualTo(401);
-        assertThat(denied.getHeader("WWW-Authenticate")).startsWith("Basic");
-        var allowed = new MockHttpServletRequest("GET", "/tasks/sample/status");
-        allowed.addHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString("ops:test-only-password".getBytes(StandardCharsets.UTF_8)));
-        var accepted = new MockHttpServletResponse();
-        filter.doFilter(allowed, accepted, new MockFilterChain());
-        assertThat(accepted.getStatus()).isEqualTo(200);
-        assertThat(allowed.getAttribute(EndpointCsrfFilter.ACTOR)).isEqualTo("ops");
-        assertThat(accepted.getHeader("Cache-Control")).isEqualTo("no-store");
+    @Test void consolePagesAndTaskRefreshAreAccessibleWithoutLogin() throws Exception {
+        String task = task("PULL", "WAITING_ACCEPTANCE", "WAITING_ACCEPTANCE");
+        for (String path : new String[]{"/services", "/config/endpoints", "/config/routes", "/tasks", "/tasks/" + task + "/status"}) {
+            mvc.perform(get(path)).andExpect(status().isOk())
+                    .andExpect(header().doesNotExist("WWW-Authenticate"))
+                    .andExpect(header().string("Cache-Control", "no-store"));
+        }
     }
 
     @Test @EnabledIfEnvironmentVariable(named = "TEST_BROWSER_EXE", matches = ".+")
     void chromiumRendersTheLiveConsoleAndStatusEndpoint() throws Exception {
         String task = task("PULL", "WAITING_ACCEPTANCE", "WAITING_ACCEPTANCE");
+        assertThat(chromiumPage("/tasks/" + task, "task", 1200)).contains("下载及技术检查通过，待平台验收",
+                "data-task-summary", "/tasks/" + task + "/status", "/js/task-refresh.js");
+        assertThat(chromiumPage("/config/pull", "routes-mobile", 390)).contains("id=\"callbacks\"", "id=\"push-config\"",
+                "id=\"pull-config\"", "新增拉取配置");
+    }
+
+    private String chromiumPage(String path, String name, int width) throws Exception {
         Path target = Path.of("target").toAbsolutePath();
-        Path output = target.resolve("console-browser.html"), errors = target.resolve("console-browser.log");
+        Path output = target.resolve("console-browser-" + name + ".html"), errors = target.resolve("console-browser-" + name + ".log");
         Path profile = Files.createTempDirectory(target, "console-chrome-");
         Process browser = new ProcessBuilder(System.getenv("TEST_BROWSER_EXE"), "--headless=new", "--no-first-run", "--disable-gpu",
                 "--disable-background-networking", "--no-proxy-server", "--disable-breakpad", "--user-data-dir=" + profile,
-                "--dump-dom", "http://127.0.0.1:" + port + "/tasks/" + task)
+                "--window-size=" + width + ",900", "--dump-dom", "http://127.0.0.1:" + port + path)
                 .redirectOutput(output.toFile()).redirectError(errors.toFile()).start();
         try {
             assertThat(browser.waitFor(40, TimeUnit.SECONDS)).isTrue();
             assertThat(browser.exitValue()).isZero();
-            assertThat(Files.readString(output)).contains("下载及技术检查通过，待平台验收", "data-task-summary",
-                    "/tasks/" + task + "/status", "/js/task-refresh.js");
+            return Files.readString(output);
         } finally { if (browser.isAlive()) browser.destroyForcibly(); }
     }
 

@@ -1,7 +1,6 @@
 package com.siwei.protocol;
 
 import java.io.*;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -10,7 +9,6 @@ import org.apache.sshd.client.SshClient;
 import org.apache.sshd.client.config.hosts.HostConfigEntryResolver;
 import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.common.config.keys.KeyUtils;
-import org.apache.sshd.common.keyprovider.FileKeyPairProvider;
 import org.apache.sshd.common.keyprovider.KeyIdentityProvider;
 import org.apache.sshd.core.CoreModuleProperties;
 import org.apache.sshd.sftp.client.*;
@@ -20,7 +18,7 @@ final class SftpRemoteFileClient extends ScopedRemoteClient {
     private ClientSession session;
     private SftpClient sftp;
 
-    SftpRemoteFileClient(EndpointRevision config, String password, Path key) throws IOException {
+    SftpRemoteFileClient(EndpointRevision config) throws IOException {
         super(config);
         // Never inherit ~/.ssh identities, host overrides, proxies, or trust-on-first-use.
         ssh.setHostConfigEntryResolver(HostConfigEntryResolver.EMPTY);
@@ -31,7 +29,7 @@ final class SftpRemoteFileClient extends ScopedRemoteClient {
         org.apache.sshd.sftp.client.impl.AbstractSftpClient.SFTP_CLIENT_CMD_TIMEOUT.set(ssh, Duration.ofSeconds(config.timeoutSeconds));
     }
 
-    void connect(EndpointRevision config, String password, Path key) throws IOException {
+    void connect(EndpointRevision config, String password) throws IOException {
         AtomicBoolean rejectedHost = new AtomicBoolean();
         ssh.setServerKeyVerifier((client, address, publicKey) -> {
             boolean trusted = config.fingerprint != null && config.fingerprint.equals(KeyUtils.getFingerPrint(publicKey));
@@ -41,11 +39,7 @@ final class SftpRemoteFileClient extends ScopedRemoteClient {
         try {
             ssh.start();
             session = ssh.connect(config.username, config.host, config.port).verify(config.timeoutSeconds * 1000L).getSession();
-            if (config.auth == EndpointRevision.Auth.KEY) {
-                FileKeyPairProvider provider = new FileKeyPairProvider(key);
-                provider.setPasswordFinder((context, resource, retry) -> password);
-                for (java.security.KeyPair pair : provider.loadKeys(session)) session.addPublicKeyIdentity(pair);
-            } else session.addPasswordIdentity(password);
+            session.addPasswordIdentity(password);
             session.auth().verify(config.timeoutSeconds * 1000L);
             sftp = SftpClientFactory.instance().createSftpClient(session);
         } catch (IOException | RuntimeException e) {

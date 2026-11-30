@@ -47,6 +47,29 @@ public class EndpointService {
     public String save(String id, EndpointForm f) { return save(id, f, false, "SAVE"); }
 
     @Transactional
+    public String saveConnection(String id, EndpointForm f) {
+        if (id != null) {
+            var current = form(id);
+            f.readRoot = current.readRoot; f.readTestFile = current.readTestFile; f.localTargetRef = current.localTargetRef;
+            f.writeRoot = current.writeRoot; f.probeDirectory = current.probeDirectory; f.localSourceRef = current.localSourceRef;
+        }
+        return save(id, f, false, "SAVE_CONNECTION");
+    }
+
+    @Transactional
+    public void savePullDirectories(String id, long revision, String remoteRoot, String localRoot, String probePath) {
+        EndpointForm f = form(id);
+        f.revision = revision;
+        String remote = ControlledPaths.remoteRoot(remoteRoot);
+        String probe = blank(probePath), local = blank(localRoot);
+        if (remote == null || local == null) throw new IllegalArgumentException("请选择远端读取根和本地落地目录");
+        if (probe != null) ControlledPaths.resolve(remote, probe);
+        validateLocalRoot(local);
+        f.readRoot = remote; f.readTestFile = probe; f.localTargetRef = local;
+        save(id, f, false, "SAVE_PULL_DIRECTORIES");
+    }
+
+    @Transactional
     public void toggle(String id, long revision) {
         EndpointForm f = form(id); f.revision = revision; f.enabled = !f.enabled;
         save(id, f, false, f.enabled ? "ENABLE" : "DISABLE");
@@ -64,20 +87,24 @@ public class EndpointService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         if (e.revision != f.revision) throw new ResponseStatusException(HttpStatus.CONFLICT, "配置已更新，请刷新页面");
         EndpointRevision previous = id == null ? null : revisions.findByEndpointIdAndRevision(id, e.revision).orElseThrow();
-        if (action.equals("SAVE")) validate(f);
+        boolean savesLogin = action.equals("SAVE") || action.equals("SAVE_CONNECTION");
+        if (savesLogin) validateLogin(f);
+        if (action.equals("SAVE")) {
+            String read = ControlledPaths.remoteRoot(f.readRoot), write = ControlledPaths.remoteRoot(f.writeRoot);
+            if (read == null && write == null) throw new IllegalArgumentException("至少配置一个远端读写根目录");
+            if (blank(f.readTestFile) != null) ControlledPaths.resolve(read, f.readTestFile);
+            if (blank(f.probeDirectory) != null) ControlledPaths.resolve(write, f.probeDirectory);
+            validateLocalRoot(f.localSourceRef);
+            validateLocalRoot(f.localTargetRef);
+        }
         if (e.id == null) e.id = UUID.randomUUID().toString();
         e.revision++; e.enabled = f.enabled;
         endpoints.saveAndFlush(e);
         EndpointRevision r = new EndpointRevision();
         r.id = UUID.randomUUID().toString(); r.endpointId = e.id; r.revision = e.revision;
         r.name = f.name; r.protocol = f.protocol; r.host = f.host; r.port = f.port; r.username = f.username;
-        r.auth = f.auth; r.keyFile = blank(f.keyFile); r.fingerprint = blank(f.fingerprint);
-        if (clear) r.keyFile = null;
-        if (r.keyFile != null) {
-            try {
-                r.keyDigest = action.equals("SAVE") ? ControlledPaths.keyDigest(ControlledPaths.keyFile(settings.getKeyDirectory(), r.keyFile)) : previous.keyDigest;
-            } catch (IOException exception) { throw new IllegalArgumentException("私钥文件不可用或超出大小限制"); }
-        }
+        r.auth = savesLogin || clear ? EndpointRevision.Auth.PASSWORD : previous.auth;
+        r.fingerprint = blank(f.fingerprint);
         r.readRoot = ControlledPaths.remoteRoot(f.readRoot); r.writeRoot = ControlledPaths.remoteRoot(f.writeRoot);
         r.readTestFile = blank(f.readTestFile); r.probeDirectory = blank(f.probeDirectory);
         r.localSourceRef = blank(f.localSourceRef); r.localTargetRef = blank(f.localTargetRef);
@@ -89,9 +116,9 @@ public class EndpointService {
             else if (previous != null && previous.auth == f.auth && previous.protocol == f.protocol && previous.hasSecret()) {
                 r.secret = cipher.encrypt(cipher.decrypt(previous), r.id);
             }
-            if (r.auth == EndpointRevision.Auth.PASSWORD && !r.hasSecret()
-                    && (previous == null || previous.hasSecret() || previous.auth != r.auth)) {
-                throw new IllegalArgumentException("密码认证需要凭据；留空仅保留同类认证的原凭据");
+            if (savesLogin && !r.hasSecret()
+                    && (previous == null || previous.hasSecret() || previous.needsPasswordReentry())) {
+                throw new IllegalArgumentException("请填写连接登录密码");
             }
         }
         revisions.saveAndFlush(r);
@@ -99,34 +126,32 @@ public class EndpointService {
         return e.id;
     }
 
-    private void validate(EndpointForm f) {
-        String read = ControlledPaths.remoteRoot(f.readRoot), write = ControlledPaths.remoteRoot(f.writeRoot);
-        if (read == null && write == null) throw new IllegalArgumentException("至少配置一个远端读写根目录");
-        if (blank(f.readTestFile) != null) ControlledPaths.resolve(read, f.readTestFile);
-        if (blank(f.probeDirectory) != null) ControlledPaths.resolve(write, f.probeDirectory);
-        if (f.protocol == EndpointRevision.Protocol.FTP) {
+    private void validateLogin(EndpointForm f) {
+        if (f.auth != EndpointRevision.Auth.PASSWORD) throw new IllegalArgumentException("连接只支持账号密码登录");
+        if (f.protocol != EndpointRevision.Protocol.SFTP) {
             if (f.password != null && f.password.codePoints().anyMatch(c -> c < 32 || c == 127))
                 throw new IllegalArgumentException("FTP 密码不能含控制字符");
-            if (f.auth != EndpointRevision.Auth.PASSWORD || blank(f.keyFile) != null || blank(f.fingerprint) != null)
-                throw new IllegalArgumentException("FTP 仅支持密码认证，不能填写 SSH 参数");
+            if (f.protocol == EndpointRevision.Protocol.FTP && blank(f.fingerprint) != null)
+                throw new IllegalArgumentException("普通 FTP 不能填写指纹");
             if (!f.isolatedFtpRoot) throw new IllegalArgumentException("FTP 需管理员确认账号根目录隔离，路径链接验证能力有限");
+            if (f.protocol == EndpointRevision.Protocol.FTPS && !validFingerprint(f.fingerprint))
+                throw new IllegalArgumentException("显式 FTPS 必须预配可信 SHA256 证书指纹");
         } else {
-            if (f.fingerprint == null || !f.fingerprint.matches("SHA256:[A-Za-z0-9+/]{43}"))
+            if (!validFingerprint(f.fingerprint))
                 throw new IllegalArgumentException("SFTP 必须预配可信 SHA256 主机指纹");
-            if (f.auth == EndpointRevision.Auth.PASSWORD && blank(f.keyFile) != null)
-                throw new IllegalArgumentException("密码认证不能引用私钥");
-            if (f.auth == EndpointRevision.Auth.KEY) {
-                try { ControlledPaths.keyFile(settings.getKeyDirectory(), f.keyFile); }
-                catch (IOException e) { throw new IllegalArgumentException("私钥必须引用管理员受限目录内可读的普通文件"); }
-            }
         }
-        for (String ref : new String[] {f.localSourceRef, f.localTargetRef}) {
-            if (blank(ref) == null) continue;
-            String path = settings.getLocalRoots().get(ref);
-            if (path == null) throw new IllegalArgumentException("本地根目录引用未由管理员配置");
-            try { ControlledPaths.localDirectory(path); }
-            catch (IOException e) { throw new IllegalArgumentException("本地根目录不可用"); }
-        }
+    }
+
+    private void validateLocalRoot(String ref) {
+        if (blank(ref) == null) return;
+        String path = settings.getLocalRoots().get(ref);
+        if (path == null) throw new IllegalArgumentException("本地根目录引用未由管理员配置");
+        try { ControlledPaths.localDirectory(path); }
+        catch (IOException e) { throw new IllegalArgumentException("本地根目录不可用"); }
+    }
+
+    private static boolean validFingerprint(String value) {
+        return value != null && value.matches("SHA256:[A-Za-z0-9+/]{43}");
     }
 
     private static String blank(String value) { return value == null || value.isBlank() ? null : value; }
@@ -134,7 +159,7 @@ public class EndpointService {
     private static EndpointForm form(EndpointRevision r) {
         EndpointForm f = new EndpointForm();
         f.revision = r.revision; f.name = r.name; f.protocol = r.protocol; f.host = r.host;
-        f.port = r.port; f.username = r.username; f.auth = r.auth; f.keyFile = r.keyFile;
+        f.port = r.port; f.username = r.username;
         f.fingerprint = r.fingerprint; f.readRoot = r.readRoot; f.writeRoot = r.writeRoot;
         f.readTestFile = r.readTestFile; f.probeDirectory = r.probeDirectory;
         f.localSourceRef = r.localSourceRef; f.localTargetRef = r.localTargetRef;

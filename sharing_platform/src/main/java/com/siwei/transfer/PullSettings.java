@@ -1,5 +1,6 @@
 package com.siwei.transfer;
 
+import com.siwei.protocol.ControlledPaths;
 import java.util.*;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
@@ -7,6 +8,8 @@ import org.springframework.stereotype.Component;
 @Component
 @ConfigurationProperties(prefix = "platform.pulls")
 public class PullSettings {
+    static final int RECURSIVE_SCAN = -1;
+    static final String DEFAULT_TASK_TYPE = "PULL";
     private boolean intakeEnabled = true;
     private Map<String, Source> sources = new HashMap<>();
     public boolean isIntakeEnabled() { return intakeEnabled; }
@@ -14,31 +17,27 @@ public class PullSettings {
     public Map<String, Source> getSources() { return sources; }
     public void setSources(Map<String, Source> value) { sources = value; }
 
-    public String snapshot(com.fasterxml.jackson.databind.ObjectMapper json, com.fasterxml.jackson.databind.JsonNode request,
-                           com.siwei.endpoint.EndpointRevision endpoint, String caller,
-                           com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers) {
-        String id = TaskService.required(request, "sourceId", 100);
-        Source source = sources.get(id);
-        if (source == null || !source.callerIds.contains(caller))
-            throw TaskService.error(org.springframework.http.HttpStatus.FORBIDDEN, "SOURCE_FORBIDDEN");
-        String target = TaskService.required(request, "targetPath", 100);
-        if (!target.equals(source.targetRef))
-            throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "INVALID_PULL_CONFIG");
-        return configuredSnapshot(json, id, TaskService.required(request, "sourcePath", 1000), endpoint, roots, transfers).toString();
+    static com.fasterxml.jackson.databind.node.ObjectNode configuredSnapshot(com.fasterxml.jackson.databind.ObjectMapper json,
+            String id, Source source, String path, com.siwei.endpoint.EndpointRevision endpoint,
+            com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers) {
+        return configuredSnapshot(json, id, source, path, endpoint, roots, transfers, false);
     }
 
-    com.fasterxml.jackson.databind.node.ObjectNode configuredSnapshot(com.fasterxml.jackson.databind.ObjectMapper json,
-            String id, String path, com.siwei.endpoint.EndpointRevision endpoint,
-            com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers) {
+    static com.fasterxml.jackson.databind.node.ObjectNode configuredSnapshot(com.fasterxml.jackson.databind.ObjectMapper json,
+            String id, Source source, String path, com.siwei.endpoint.EndpointRevision endpoint,
+            com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers, boolean managed) {
         try {
-            Source source = sources.get(id);
-            if (!endpoint.endpointId.equals(source.endpointId) || !Objects.equals(source.targetRef, endpoint.localTargetRef))
+            if (!endpoint.endpointId.equals(source.endpointId) || (!managed && !Objects.equals(source.targetRef, endpoint.localTargetRef)))
                 throw new IllegalArgumentException();
-            com.siwei.protocol.ControlledPaths.relative(source.sourcePath);
-            if (com.siwei.protocol.ControlledPaths.resolve(endpoint.readRoot, path).length() > 1000) throw new IllegalArgumentException();
+            resolveScope(endpoint.readRoot, source.sourcePath);
+            if (resolveScope(endpoint.readRoot, path).length() > 1000) throw new IllegalArgumentException();
             if (!within(path, source.sourcePath)) throw new IllegalArgumentException();
+            if (source.scanDepth == 0 && "/".equals(path) && (!managed || "/".equals(endpoint.readRoot)))
+                throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "ROOT_REQUIRES_DIRECTORY_SCAN");
+            if (source.scanDepth == RECURSIVE_SCAN && !"FILE".equals(source.unitType))
+                throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "RECURSIVE_SCAN_REQUIRES_FILES");
             if (!Set.of("FILE", "PACKAGE_DIR").contains(source.unitType) || !Set.of("BASIC", "HASH").contains(source.validation)
-                    || source.scanDepth < 0 || source.scanDepth > 8 || source.stableObservations < 1
+                    || source.scanDepth < RECURSIVE_SCAN || source.scanDepth > 8 || source.stableObservations < 1
                     || source.observationSeconds < 1 || source.acceptanceSeconds < 1
                     || (source.minimumObservationSeconds != null && source.minimumObservationSeconds < 0)) throw new IllegalArgumentException();
             java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + source.filePattern);
@@ -49,20 +48,18 @@ public class PullSettings {
             if (!Set.of("https", "http", "smb").contains(access.getScheme()) || access.getHost() == null
                     || access.getUserInfo() != null || access.getQuery() != null || access.getFragment() != null
                     || access.getRawPath().contains("..")) throw new IllegalArgumentException();
-            TransferSettings.Caller recipient = transfers.getCallers().get(source.recipientId);
-            if (recipient == null || recipient.getToken() == null || recipient.getToken().isBlank()
-                    || !recipient.getEndpointIds().contains(endpoint.endpointId)) throw new IllegalArgumentException();
-            java.net.URI url = java.net.URI.create(recipient.getNotificationUrl());
-            if (!Set.of("http", "https").contains(url.getScheme()) || url.getHost() == null || url.getUserInfo() != null
-                    || url.getFragment() != null) throw new IllegalArgumentException();
+            TransferSettings.Caller recipient = source.recipientId == null ? null : transfers.getCallers().get(source.recipientId);
+            if (!managed && (recipient == null || !recipient.getEndpointIds().contains(endpoint.endpointId))) throw new IllegalArgumentException();
+            if (source.taskType != null && !source.taskType.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw new IllegalArgumentException();
             var config = json.valueToTree(source);
             var result = (com.fasterxml.jackson.databind.node.ObjectNode) config;
             result.remove("callerIds");
+            if (source.taskType == null) result.remove("taskType");
             result.put("sourceId", id);
             result.put("accessBase", access.normalize().toASCIIString().replaceAll("/+$", ""));
             result.put("localRoot", com.siwei.protocol.ControlledPaths.localDirectory(roots.getLocalRoots().get(source.targetRef)).toString());
             result.put("remoteRoot", endpoint.readRoot);
-            result.put("notificationUrl", url.toString());
+            if (!managed && ConsoleQueryService.validNotification(recipient.getNotificationUrl())) result.put("notificationUrl", recipient.getNotificationUrl());
             return result;
         } catch (java.io.IOException | IllegalArgumentException | NullPointerException error) {
             throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "INVALID_PULL_CONFIG");
@@ -73,13 +70,27 @@ public class PullSettings {
         return path.equals(scope) || path.startsWith(scope + "/") || scope.equals("/");
     }
 
+    static String resolveScope(String readRoot, String path) {
+        if (!"/".equals(path)) return ControlledPaths.resolve(readRoot, path);
+        String root = ControlledPaths.remoteRoot(readRoot);
+        if (root == null) throw new IllegalArgumentException();
+        return root;
+    }
+
+    static int pathDepth(String path) {
+        if ("/".equals(path)) return 0;
+        return (path.startsWith("/") ? path.substring(1) : path).split("/").length;
+    }
+
     public static class Source {
-        private String endpointId, sourcePath, targetRef, recipientId, accessBase;
+        private String endpointId, sourcePath, targetRef, recipientId, accessBase, taskType;
         private String unitType = "FILE", validation = "BASIC", filePattern = "*", manifestName, readyName;
         private int scanDepth, stableObservations = 3, observationSeconds = 60, acceptanceSeconds = 86400;
         private Integer minimumObservationSeconds;
         private Set<String> callerIds = new HashSet<>();
         public String getEndpointId() { return endpointId; }
+        public String getTaskType() { return taskType; }
+        public void setTaskType(String value) { taskType = value; }
         public void setEndpointId(String v) { endpointId = v; }
         public String getSourcePath() { return sourcePath; }
         public void setSourcePath(String v) { sourcePath = v; }

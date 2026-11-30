@@ -4,6 +4,7 @@ import java.util.*;
 import javax.servlet.http.HttpServletRequest;
 import javax.validation.Valid;
 import com.siwei.endpoint.*;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -19,15 +20,18 @@ public class EndpointController {
     private final EndpointProbeRepository probes;
     private final ProbeRunner runner;
     private final ConsoleOperations operations;
-    public EndpointController(EndpointService service, EndpointProbeRepository probes, ProbeRunner runner, ConsoleOperations operations) {
+    private final int refresh;
+    public EndpointController(EndpointService service, EndpointProbeRepository probes, ProbeRunner runner, ConsoleOperations operations,
+                              @Value("${platform.console.refresh-millis:2000}") int refresh) {
         this.service = service; this.probes = probes; this.runner = runner; this.operations = operations;
+        this.refresh = Math.max(1000, Math.min(refresh, 60000));
     }
 
     @InitBinder("form")
     void bind(WebDataBinder binder) {
         binder.initDirectFieldAccess();
-        binder.setAllowedFields("revision", "name", "protocol", "host", "port", "username", "auth", "password", "keyFile",
-                "fingerprint", "readRoot", "writeRoot", "readTestFile", "probeDirectory", "localSourceRef", "localTargetRef",
+        binder.setAllowedFields("revision", "name", "protocol", "host", "port", "username", "auth", "password",
+                "fingerprint",
                 "timeoutSeconds", "concurrency", "passive", "isolatedFtpRoot", "enabled");
     }
     @ModelAttribute("csrfToken")
@@ -41,7 +45,16 @@ public class EndpointController {
         List<Row> rows = new ArrayList<>();
         for (Endpoint e : service.list()) rows.add(new Row(e, service.current(e.id), probes.findFirstByEndpointIdOrderByStartedAtDesc(e.id).orElse(null)));
         model.addAttribute("rows", rows);
+        model.addAttribute("refresh", refresh);
         return "config/endpoints";
+    }
+    @GetMapping("/{id}/probe-status")
+    String probeStatus(@PathVariable String id, Model model) {
+        EndpointRevision revision = service.current(id);
+        EndpointProbe probe = probes.findFirstByEndpointIdOrderByStartedAtDesc(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        model.addAttribute("result", new ProbeResult(revision, probe));
+        return "config/endpoints :: probeResult";
     }
     @GetMapping("/new")
     String create(Model model) { model.addAttribute("form", new EndpointForm()); return "config/endpoint-edit"; }
@@ -53,10 +66,11 @@ public class EndpointController {
     }
     @PostMapping({"", "/{id}"})
     String save(@PathVariable(required = false) String id, @Valid @ModelAttribute("form") EndpointForm form,
-                BindingResult errors, Model model, javax.servlet.http.HttpServletResponse response) {
-        if (Arrays.stream(errors.getSuppressedFields()).anyMatch(name -> !name.equals("_csrf"))) errors.reject("parameters");
+                BindingResult errors, Model model, HttpServletRequest request, javax.servlet.http.HttpServletResponse response) {
+        if (request.getParameterMap().containsKey("id") || Arrays.stream(errors.getSuppressedFields())
+                .anyMatch(name -> !name.equals("_csrf") && !name.equals("id"))) errors.reject("parameters");
         if (!errors.hasErrors()) {
-            try { service.save(id, form); return "redirect:/config/endpoints"; }
+            try { service.saveConnection(id, form); return "redirect:/config/endpoints"; }
             catch (IllegalArgumentException e) { model.addAttribute("validationMessage", e.getMessage()); }
         }
         form.password = "";
@@ -96,11 +110,42 @@ public class EndpointController {
         public final String id, name, protocol, host;
         public final int port;
         public final long revision;
-        public final boolean enabled, stale;
-        public final EndpointProbe probe;
+        public final boolean enabled;
+        public final ProbeResult result;
         Row(Endpoint e, EndpointRevision r, EndpointProbe p) {
             id = e.id; name = r.name; protocol = r.protocol.name(); host = r.host; port = r.port;
-            revision = r.revision; enabled = e.enabled; probe = p; stale = p != null && !p.revisionId.equals(r.id);
+            revision = r.revision; enabled = e.enabled; result = p == null ? null : new ProbeResult(r, p);
+        }
+    }
+
+    public static class ProbeResult {
+        public final EndpointProbe probe;
+        public final boolean stale, running, completed;
+
+        ProbeResult(EndpointRevision revision, EndpointProbe probe) {
+            this.probe = probe;
+            stale = !probe.revisionId.equals(revision.id);
+            running = "RUNNING".equals(probe.status);
+            completed = "COMPLETED".equals(probe.status);
+        }
+
+        public String getStatusLabel() {
+            switch (probe.status) {
+                case "RUNNING": return "检测中";
+                case "COMPLETED": return "检测完成";
+                case "FAILED": return "检测失败";
+                case "TIMED_OUT": return "检测超时";
+                case "INTERRUPTED": return "检测中断";
+                case "BUSY": return "检测繁忙";
+                default: return probe.status;
+            }
+        }
+
+        public String metric(boolean passed, String stage) {
+            if (passed) return "通过";
+            String prefix = stage + ": ";
+            return probe.details.lines().anyMatch(line -> line.startsWith(prefix) && !line.startsWith(prefix + "NOT_TESTED"))
+                    ? "未通过" : "未检测";
         }
     }
 }

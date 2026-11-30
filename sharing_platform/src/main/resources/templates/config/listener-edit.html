@@ -3,55 +3,176 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>监听配置 · 数据共享平台</title>
+  <title th:text="${(listener == null ? '新增监听' : '编辑监听') + ' · 应急数据共享平台'}">监听配置 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <h1 th:text="${listener == null ? '新增监听' : '编辑监听'}"></h1>
-    <a class="button button-secondary" th:href="@{/config/listeners}">返回监听列表</a>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>资源配置</span>
+          <span class="breadcrumb-sep">/</span>
+          <a th:href="@{/config/listeners}">拉取监听</a>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current" th:text="${listener == null ? '新增监听' : '编辑监听'}">监听配置</span>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <a class="btn btn-secondary" th:href="@{/config/listeners}">返回监听列表</a>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <h1 th:text="${listener == null ? '新增监听' : '编辑监听'}">监听配置</h1>
+          <p class="page-subtitle">数据单元、校验等级与接收方自动继承自所选拉取来源规则。</p>
+        </div>
+      </div>
+
+      <div class="alert alert-warning form-container" th:if="${#lists.isEmpty(sourceDetails)}">
+        <span>暂无拉取来源。新增来源并保存后即可创建监听。</span>
+      </div>
+
+      <form method="post" class="card form-container" data-listener-form
+            th:attr="data-orig-source=${listener == null ? '' : listener.source_id},data-orig-path=${listener == null ? '' : listener.source_path}"
+            th:action="${listener == null} ? @{/config/listeners} : @{/config/listeners/{id}(id=${listener.id})}">
+        <input type="hidden" name="_csrf" th:value="${csrfToken}">
+        <input th:if="${listener != null}" type="hidden" name="editVersion" th:value="${listener.edit_version}">
+        <input th:if="${listener != null}" type="hidden" name="mode" th:value="${listener.initial_mode}">
+
+        <div class="form-block">
+          <h2 class="form-block-title">基本监听规则</h2>
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label" for="ls-name">监听名称 <span class="req-star">*</span></label>
+              <input id="ls-name" name="name" maxlength="100" required
+                     th:value="${listener == null ? '' : listener.name}" placeholder="例如：卫星遥感入库监听">
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ls-source">拉取来源 <span class="req-star">*</span></label>
+              <select id="ls-source" name="sourceId" required>
+                <option value="">请选择已配置的拉取来源</option>
+                <option th:each="source : ${sourceDetails}" th:value="${source.id}" th:text="${source.id}"
+                        th:selected="${source.id == (listener == null ? selectedSource : listener.source_id)}"></option>
+              </select>
+              <a th:if="${listener == null}" th:href="@{/config/routes/pull-sources/new(listener=true)}">新增拉取来源</a>
+              <a th:if="${listener != null}" th:href="@{/config/routes#pull-config}">管理拉取来源</a>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ls-path">扫描目录（相对连接读取根） <span class="req-star">*</span></label>
+              <input id="ls-path" class="mono" name="sourcePath" maxlength="1000" required
+                     th:value="${listener == null ? selectedPath : listener.source_path}" placeholder="例如：incoming/batch">
+              <span class="field-help">来源允许时，填 <code>/</code> 扫描连接读取根。</span>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="ls-period">扫描周期（秒） <span class="req-star">*</span></label>
+              <input id="ls-period" name="period" type="number" min="1" max="86400" required
+                     th:value="${listener == null ? defaultPeriod : listener.period_seconds}">
+            </div>
+
+            <div class="field" th:if="${listener == null}">
+              <label class="field-label" for="ls-mode">首次扫描策略</label>
+              <select id="ls-mode" name="mode">
+                <option value="IMPORT_EXISTING">导入已有数据（首次扫描即拉取存量）</option>
+                <option value="BASELINE_ONLY">仅登记基线（跳过存量，仅拉取后续新增）</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 来源规则联动预览 -->
+          <div class="source-preview" data-source-preview hidden th:if="${sourceDetails != null && !#lists.isEmpty(sourceDetails)}">
+            <div class="source-preview-title">所选来源继承规则预览</div>
+            <div th:each="sd : ${sourceDetails}" th:attr="data-source-card=${sd.id},data-default-path=${sd.sourcePath}" hidden>
+              <div class="kv-grid">
+                <div class="kv-item">
+                  <span class="kv-label">绑定远端连接</span>
+                  <span class="kv-val">
+                    <span class="proto-tag" th:if="${!#strings.isEmpty(sd.protocol)}" th:classappend="|proto-${sd.protocol}|" th:text="${sd.protocol}"></span>
+                    <strong th:text="${sd.endpointName}"></strong>
+                  </span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">默认允许范围</span>
+                  <span class="kv-val"><code th:text="${sd.sourcePath}"></code></span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">单元模式 / 层级 / 匹配</span>
+                  <span class="kv-val" th:text="|${ui.unitType(sd.unitType)} · ${sd.scanDepth == -1 ? '包含子目录' : '层级 ' + sd.scanDepth} · ${sd.filePattern}|"></span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">校验等级</span>
+                  <span class="kv-val" th:text="${ui.validation(sd.validation)}"></span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">本地目标 / 接收方</span>
+                  <span class="kv-val" th:text="|${sd.targetRef} · ${sd.recipientId}|"></span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">就绪判定条件</span>
+                  <span class="kv-val" th:if="${sd.manifestName != null || sd.readyName != null}"
+                        th:text="|信号文件 ${sd.manifestName ?: ''} ${sd.readyName ?: ''}|"></span>
+                  <span class="kv-val" th:if="${sd.manifestName == null && sd.readyName == null}"
+                        th:text="|稳定观察 ≥ ${sd.stableObservations} 次且 ≥ ${sd.minimumObservationSeconds} 秒|"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 编辑模式：当前快照与范围变更确认 -->
+        <div class="form-block" th:if="${listener != null}">
+          <h2 class="form-block-title">当前生效快照（v<span th:text="${listener.revision}">1</span>）</h2>
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">首次扫描模式</span>
+              <span class="kv-val" th:text="${listener.initial_mode == 'BASELINE_ONLY' ? '仅登记基线' : '导入已有数据'}"></span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">单元 / 层级 / 匹配</span>
+              <span class="kv-val" th:text="|${ui.unitType(listener.unitType)} · ${listener.scanDepth == '-1' ? '包含子目录' : '层级 ' + listener.scanDepth} · ${listener.filePattern}|"></span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">校验 / 目标 / 接收方</span>
+              <span class="kv-val" th:text="|${ui.validation(listener.validation)} · ${listener.targetRef} · ${listener.recipientId}|"></span>
+            </div>
+            <div class="kv-item kv-full">
+              <span class="kv-label">就绪依据</span>
+              <span class="kv-val" th:if="${listener.manifestName != null || listener.readyName != null}"
+                    th:text="|完成依据：${listener.manifestName ?: ''} ${listener.readyName ?: ''}|"></span>
+              <span class="kv-val" th:if="${listener.manifestName == null && listener.readyName == null}"
+                    th:text="|稳定观察至少 ${listener.stableObservations} 次、${listener.minimumObservationSeconds} 秒|"></span>
+            </div>
+          </div>
+
+          <div class="check-stack" data-inherit-box>
+            <label class="check-row">
+              <input type="checkbox" name="inherit" value="true">
+              <span>
+                <strong>确认变更来源或扫描范围并保留历史记录</strong>
+                <span class="check-row-desc">修改来源规则或扫描目录时必须勾选：保留已处理交付和原基线，新增范围中的未交付数据按就绪规则拉取。</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-actions-bar">
+          <a class="btn btn-secondary" th:href="@{/config/listeners}">取消</a>
+          <button type="submit" class="btn btn-primary" th:disabled="${#lists.isEmpty(sourceDetails)}">保存监听</button>
+        </div>
+      </form>
+    </main>
   </div>
-  <form method="post" class="panel fields"
-        th:action="${listener == null} ? @{/config/listeners} : @{/config/listeners/{id}(id=${listener.id})}">
-    <input type="hidden" name="_csrf" th:value="${csrfToken}">
-    <input th:if="${listener != null}" type="hidden" name="editVersion" th:value="${listener.edit_version}">
-    <div class="form-grid">
-      <label>监听名称<input name="name" maxlength="100" required th:value="${listener == null ? '' : listener.name}"></label>
-      <label>拉取来源
-        <select name="sourceId" required>
-          <option value="">请选择来源</option>
-          <option th:each="source : ${sources}" th:value="${source}" th:text="${source}"
-                  th:selected="${listener != null && source == listener.source_id}"></option>
-        </select>
-      </label>
-      <label>扫描范围（相对连接读取根）
-        <input name="sourcePath" maxlength="1000" required th:value="${listener == null ? '' : listener.source_path}">
-      </label>
-      <label>扫描周期（秒）
-        <input name="period" type="number" min="1" max="86400" required th:value="${listener == null ? 60 : listener.period_seconds}">
-      </label>
-      <label th:if="${listener == null}">首次扫描
-        <select name="mode">
-          <option value="IMPORT_EXISTING">导入已有数据</option>
-          <option value="BASELINE_ONLY">登记首次完整扫描的基线</option>
-        </select>
-      </label>
-    </div>
-    <div th:if="${listener != null}">
-      <input type="hidden" name="mode" th:value="${listener.initial_mode}">
-      <p th:text="|当前规则版本 ${listener.revision} · ${listener.unitType} · 层级 ${listener.scanDepth} · 匹配 ${listener.filePattern}|"></p>
-      <p th:text="|${listener.validation} 校验 · 目标 ${listener.targetRef} · 接收方 ${listener.recipientId}|"></p>
-      <p th:if="${listener.manifestName != null || listener.readyName != null}"
-         th:text="|完成依据 ${listener.manifestName ?: ''} ${listener.readyName ?: ''}|"></p>
-      <p th:if="${listener.manifestName == null && listener.readyName == null}"
-         th:text="|稳定观察至少 ${listener.stableObservations} 次、${listener.minimumObservationSeconds} 秒|"></p>
-      <label><input type="checkbox" name="inherit" value="true"> 按新范围补扫，保留已处理交付和原基线。新增范围中的未交付数据将按就绪规则拉取。</label>
-    </div>
-    <p class="field-hint">数据单元、就绪规则、校验和接收方继承自来源配置。</p>
-    <div class="actions"><button th:disabled="${#sets.isEmpty(sources)}">保存监听</button></div>
-  </form>
-</main>
+</div>
 </body>
 </html>

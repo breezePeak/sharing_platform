@@ -1,6 +1,7 @@
 package com.siwei;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.siwei.config.DatabaseProperties;
 import com.siwei.endpoint.*;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -27,31 +28,24 @@ class ReleaseRecoveryIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
     private static final Pattern PORT = Pattern.compile("Tomcat started on port\\(s\\): ([0-9]+)");
-    private static final String TOKEN = "recovery-fixture-only";
     @TempDir Path root;
 
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)
-    void killedApplicationRecoversTheSamePublishedPullThenAcceptance(EndpointRevision.Protocol protocol) throws Exception {
+    void killedApplicationRecoversTheSamePublishedPullAndCompletesItsCenterCallback(EndpointRevision.Protocol protocol) throws Exception {
         String schema = "recovery_it_" + UUID.randomUUID().toString().replace("-", "");
         String endpoint = UUID.randomUUID().toString(), revision = UUID.randomUUID().toString();
         String appName = schema + "_child";
         Path remoteRoot = Files.createDirectory(root.resolve("remote"));
         Path local = Files.createDirectory(root.resolve("delivery"));
-        var key = new EndpointSettings();
-        byte[] random = new byte[32];
-        new java.security.SecureRandom().nextBytes(random);
-        key.setMasterKey(Base64.getEncoder().encodeToString(random));
         HttpServer receiver = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var notices = new java.util.concurrent.CopyOnWriteArrayList<String>();
-        receiver.createContext("/notify", exchange -> {
-            String body = new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-            notices.add(body);
-            var notice = JSON.readTree(body);
-            byte[] ack = JSON.writeValueAsBytes(Map.of("accepted", true, "notificationId", notice.path("notificationId").asText(),
-                    "taskRecordId", notice.path("taskRecordId").asText()));
-            exchange.sendResponseHeaders(200, ack.length);
-            try (var output = exchange.getResponseBody()) { output.write(ack); }
-        });
+        for (String path : List.of("/doAsk", "/doComplete")) {
+            receiver.createContext(path, exchange -> {
+                notices.add(path + " " + new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(204, -1);
+                exchange.close();
+            });
+        }
         receiver.start();
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL);
              Connection database = DriverManager.getConnection(URL, USER, PASSWORD)) {
@@ -59,24 +53,26 @@ class ReleaseRecoveryIT {
             database.setSchema(schema);
             try (Statement sql = database.createStatement()) {
                 sql.execute("INSERT INTO endpoint(id,revision,enabled) VALUES ('" + endpoint + "',1,true)");
-                sql.execute("CREATE FUNCTION hold_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(45); RETURN NEW; END $$");
-                sql.execute("CREATE TRIGGER hold_completion BEFORE INSERT ON transfer_notification FOR EACH ROW EXECUTE PROCEDURE hold_completion()");
+                sql.execute("CREATE FUNCTION hold_publication() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(45); RETURN NEW; END $$");
+                sql.execute("CREATE TRIGGER hold_publication BEFORE UPDATE OF status ON pull_transfer FOR EACH ROW "
+                        + "WHEN (OLD.status='PUBLISHING' AND NEW.status='PUBLISHED') EXECUTE PROCEDURE hold_publication()");
             }
             try (PreparedStatement insert = database.prepareStatement("INSERT INTO endpoint_revision(id,endpoint_id,revision,name,protocol,host,port,"
-                    + "username,auth,secret,fingerprint,read_root,local_target_ref,timeout_seconds,concurrency,passive,isolated_ftp_root,created_at)"
+                    + "username,auth,password_secret,fingerprint,read_root,local_target_ref,timeout_seconds,concurrency,passive,isolated_ftp_root,created_at)"
                     + " VALUES (?,?,1,'Recovery test',?,'127.0.0.1',?,'tester','PASSWORD',?,?,'/','delivery',5,1,true,true,now())")) {
                 insert.setString(1, revision); insert.setString(2, endpoint); insert.setString(3, protocol.name());
-                insert.setInt(4, server.port); insert.setString(5, new CredentialCipher(key).encrypt(ProtocolServers.PASSWORD, revision));
-                insert.setString(6, protocol == EndpointRevision.Protocol.SFTP ? server.fingerprint : null);
+                insert.setInt(4, server.port);
+                insert.setString(5, new CredentialCipher(new DatabaseProperties(URL, USER, PASSWORD)).encrypt(ProtocolServers.PASSWORD, revision));
+                insert.setString(6, server.fingerprint);
                 insert.executeUpdate();
             }
             byte[] expected = Files.readAllBytes(remoteRoot.resolve("sample.bin"));
             String request = JSON.writeValueAsString(Map.of("taskId", "restart-task", "direction", "PULL", "endpointId", endpoint,
                     "sourceId", "recovery", "sourcePath", "sample.bin", "targetPath", "delivery"));
             String task, transfer, oldClaim;
-            try (Running acceptedApp = start(schema, appName, endpoint, local, key, receiver.getAddress().getPort(), "accepted")) {
+            try (Running acceptedApp = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "accepted")) {
                 HttpResponse<String> accepted = post(acceptedApp, "/api/transfers/tasks", request);
-                assertThat(accepted.statusCode()).isEqualTo(202);
+                assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(202);
                 task = JSON.readTree(accepted.body()).path("taskRecordId").asText();
                 assertThat(scalar(database, "SELECT status FROM transfer_task WHERE id=?", task)).isEqualTo("QUEUED");
                 try (Statement sql = database.createStatement(); ResultSet lock = sql.executeQuery(
@@ -87,7 +83,7 @@ class ReleaseRecoveryIT {
                 acceptedApp.kill();
             }
             disconnectChild(database, appName);
-            try (Running first = start(schema, appName, endpoint, local, key, receiver.getAddress().getPort(), "publishing")) {
+            try (Running first = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "publishing")) {
                 StreamingFtpServer.await(() -> {
                     String id = scalar(database, "SELECT id FROM pull_transfer WHERE owner_task_id=?", task);
                     return id != null && Files.isRegularFile(local.resolve("pending").resolve(id).resolve(".sharing-complete"));
@@ -99,22 +95,21 @@ class ReleaseRecoveryIT {
                 first.kill();
             }
             disconnectChild(database, appName);
-            try (Statement sql = database.createStatement()) { sql.execute("DROP TRIGGER hold_completion ON transfer_notification"); }
+            try (Statement sql = database.createStatement()) { sql.execute("DROP TRIGGER hold_publication ON pull_transfer"); }
             Files.delete(remoteRoot.resolve("sample.bin"));
-            try (Running restarted = start(schema, appName, endpoint, local, key, receiver.getAddress().getPort(), "after")) {
-                StreamingFtpServer.await(() -> "WAITING_ACCEPTANCE".equals(scalar(database, "SELECT status FROM transfer_task WHERE id=?", task))
-                        && "ACKED".equals(scalar(database, "SELECT status FROM transfer_notification WHERE transfer_id=?", transfer)), Duration.ofSeconds(30));
+            try (Running restarted = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "after")) {
+                StreamingFtpServer.await(() -> "COMPLETE".equals(scalar(database, "SELECT phase FROM transfer_task WHERE id=?", task))
+                        && "ACKED".equals(scalar(database, "SELECT status FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", task)),
+                        Duration.ofSeconds(30));
                 assertThat(Files.readAllBytes(local.resolve("pending").resolve(transfer).resolve("sample.bin"))).isEqualTo(expected);
                 assertThat(scalar(database, "SELECT cast(count(*) AS varchar) FROM pull_transfer WHERE owner_task_id=?", task)).isEqualTo("1");
-                assertThat(scalar(database, "SELECT cast(count(*) AS varchar) FROM transfer_notification WHERE transfer_id=?", transfer)).isEqualTo("1");
-                assertThat(notices).hasSize(1);
+                assertThat(scalar(database, "SELECT cast(count(*) AS varchar) FROM transfer_notification WHERE task_id=?", task)).isEqualTo("2");
+                assertThat(notices).hasSize(2);
+                assertThat(notices.get(0)).startsWith("/doAsk ").contains("<taskId>restart-task</taskId>", "<path>sample.bin</path>");
+                assertThat(notices.get(1)).startsWith("/doComplete ").contains("<taskId>restart-task</taskId>", "/pending/" + transfer + "/");
                 assertThat(JSON.readTree(post(restarted, "/api/transfers/tasks", request).body()).path("taskRecordId").asText()).isEqualTo(task);
-                String receipt = JSON.writeValueAsString(Map.of("transferId", transfer, "result", "ACCEPTED", "sourceVersion",
-                        scalar(database, "SELECT source_version FROM pull_transfer WHERE id=?", transfer)));
-                assertThat(post(restarted, "/api/sharing/pull/confirmations", receipt).statusCode()).isEqualTo(200);
-                assertThat(post(restarted, "/api/sharing/pull/confirmations", receipt).statusCode()).isEqualTo(200);
                 assertThat(scalar(database, "SELECT status FROM transfer_task WHERE id=?", task)).isEqualTo("SUCCEEDED");
-                System.out.printf("RELEASE_RECOVERY protocol=%s forced_stops=2 deliveries=1 notifications=1%n", protocol);
+                System.out.printf("RELEASE_RECOVERY protocol=%s forced_stops=2 deliveries=1 notifications=2%n", protocol);
             }
         } finally {
             receiver.stop(0);
@@ -132,7 +127,7 @@ class ReleaseRecoveryIT {
         }
     }
 
-    private Running start(String schema, String name, String endpoint, Path local, EndpointSettings key, int receiver, String run) throws Exception {
+    private Running start(String schema, String name, String endpoint, Path local, int receiver, String run) throws Exception {
         Path jar;
         try (var paths = Files.list(Path.of("target"))) {
             jar = paths.filter(path -> path.getFileName().toString().matches("sharing_platform-.*[.]jar")).findFirst().orElseThrow();
@@ -144,9 +139,10 @@ class ReleaseRecoveryIT {
         String config = JSON.writeValueAsString(Map.of("spring", Map.of("datasource", Map.of("hikari", Map.of("connection-init-sql",
                 "SET application_name TO '" + name + "'"))), "platform", Map.of(
                 "recovery", Map.of("test-instance-lock", true, "dispatch-enabled", !run.equals("accepted")),
-                "endpoints", Map.of("master-key", key.getMasterKey(), "local-roots", Map.of("delivery", local.toString())),
-                "transfers", Map.of("callers", Map.of("test", Map.of("token", TOKEN, "endpoint-ids", List.of(endpoint),
-                        "notification-url", "http://127.0.0.1:" + receiver + "/notify"))),
+                "endpoints", Map.of("local-roots", Map.of("delivery", local.toString())),
+                "transfers", Map.of("callers", Map.of("test", Map.of("endpoint-ids", List.of(endpoint),
+                        "xml-feedback-url", "http://127.0.0.1:" + receiver + "/doAsk",
+                        "xml-completion-url", "http://127.0.0.1:" + receiver + "/doComplete"))),
                 "pulls", Map.of("sources", Map.of("recovery", Map.of("endpoint-id", endpoint, "source-path", "sample.bin", "target-ref", "delivery",
                         "recipient-id", "test", "caller-ids", List.of("test"), "access-base", "https://business.example/data", "stable-observations", 1))))));
         builder.environment().put("SPRING_APPLICATION_JSON", config);
@@ -178,7 +174,7 @@ class ReleaseRecoveryIT {
 
     private static HttpResponse<String> post(Running app, String path, String body) throws Exception {
         return HTTP.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port + path)).timeout(Duration.ofSeconds(10))
-                .header("Authorization", "Bearer " + TOKEN).header("Content-Type", "application/json")
+                .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 

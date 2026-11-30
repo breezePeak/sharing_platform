@@ -14,9 +14,9 @@ public class PullConfirmationController {
     public PullConfirmationController(TaskService tasks, PullProcessor pulls) { this.tasks = tasks; this.pulls = pulls; }
 
     @PostMapping(value = "/api/sharing/pull/confirmations", consumes = "application/json")
-    public Map<String, Object> confirm(@RequestHeader(value = "Authorization", required = false) String authorization,
+    public Map<String, Object> confirm(@RequestHeader(value = TransferController.CALLER_HEADER, required = false) String callerId,
                                        HttpServletRequest request) {
-        String recipient = tasks.authenticate(authorization);
+        String recipient = tasks.resolveCaller(callerId);
         return pulls.confirm(recipient, tasks.parseJson(TransferController.body(request)));
     }
 }

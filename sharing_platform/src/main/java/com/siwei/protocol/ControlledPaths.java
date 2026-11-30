@@ -41,15 +41,6 @@ public final class ControlledPaths {
         return path.toRealPath();
     }
 
-    public static Path keyFile(String directory, String file) throws IOException {
-        if (directory == null || directory.isBlank() || file == null || !file.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}")) throw invalid();
-        Path root = localDirectory(directory);
-        Path path = root.resolve(file);
-        rejectLinks(path);
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(path)) throw invalid();
-        return path;
-    }
-
     private static void rejectLinks(Path path) throws IOException {
         Path current = path.getRoot();
         for (Path part : path) {
@@ -58,20 +49,6 @@ public final class ControlledPaths {
                     java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (attributes.isSymbolicLink() || attributes.isOther()) throw invalid();
         }
-    }
-    public static String keyDigest(Path path) throws IOException {
-        try (java.io.InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[8192]; int length; long count = 0;
-            while ((length = input.read(buffer)) != -1) {
-                count += length;
-                if (count > 1024 * 1024) throw new IOException("KEY_FILE_TOO_LARGE");
-                digest.update(buffer, 0, length);
-            }
-            StringBuilder hex = new StringBuilder();
-            for (byte value : digest.digest()) hex.append(String.format("%02x", value & 255));
-            return hex.toString();
-        } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException("SHA256_UNAVAILABLE"); }
     }
     private static IllegalArgumentException invalid() { return new IllegalArgumentException("路径必须位于配置根目录内，且不能含链接或特殊路径段"); }
 }

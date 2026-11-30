@@ -1,12 +1,12 @@
 # 任务接口契约（PR-03/04/05）
 
-本页是 JSON 任务接口的实施契约。PR-04 接入 PUSH，PR-05 接入单次 PULL 和验收回执，PR-06 支持引用监听配置执行单次 PULL。旧 XML 仍为暂定契约，默认关闭。PULL 验收回执使用 JSON 接口。
+本页描述 JSON 任务受理和查询。新建 PULL 任务的中心回调使用 XML，详见 [拉取回调](provisional/legacy-xml.md#拉取回调)。JSON 拉取通知和验收回执用于升级前已保存旧回调配置的任务。
 
-## 身份与配置
+## 调用方与配置
 
-所有 `/api` 任务接口使用 `Authorization: Bearer <token>`。调用方身份由服务端 `platform.transfers.callers` 中的令牌绑定，忽略客户端自报的 callerId。每个调用方必须配置允许的 `endpoint-ids` 和固定 `notification-url`。令牌、连接凭据及通知地址均不来自任务请求。页面仍无需登录；API 使用独立令牌。
+任务受理、查询和拉取验收按 `platform.transfers.callers` 中配置的调用方执行。只有一个调用方时自动使用该配置；有多个时用 `X-Caller-Id` 请求头提供调用方名称。该名称用于选择路由和数据范围，接口访问范围由部署网络及反向代理控制。每个调用方配置允许的 `endpoint-ids` 和固定 `notification-url`。连接凭据和通知地址由服务端配置。
 
-例如在部署配置中加入（实际令牌由环境密钥注入，不提交到仓库）：
+单调用方配置示例。
 
 ```yaml
 platform:
@@ -15,14 +15,11 @@ platform:
     notification-attempts: 5
     callers:
       scheduler:
-        token: ${SCHEDULER_API_TOKEN}
         endpoint-ids: ["已配置的 endpoint UUID"]
         notification-url: https://已授权接收端.example/notify
-        xml-routes:
-          weather: "已配置的 endpoint UUID"
 ```
 
-`endpoint-ids` 与 `xml-routes` 由管理员维护。通知 URL 只允许 HTTP(S)，不跟随重定向。密钥应使用不同于数据库凭据的独立值。没有配置调用方时，API 返回 401。
+`endpoint-ids` 由管理员维护。通知 URL 只允许 HTTP(S)，不跟随重定向。没有配置调用方时返回 `503 CALLER_NOT_CONFIGURED`。多调用方未指定名称时返回 `400 CALLER_REQUIRED`，指定未知名称时返回 `400 CALLER_NOT_CONFIGURED`。
 
 支持在同一调用方下配置完整路由；无需新管理系统，修改受限外置 YAML 后按现有方式重启加载：
 
@@ -31,7 +28,6 @@ platform:
   transfers:
     callers:
       scheduler:
-        token: ${SCHEDULER_API_TOKEN}
         endpoint-ids: ["endpoint UUID"]
         notification-url: https://receiver.example/notify
         routes:
@@ -44,9 +40,17 @@ platform:
             notification-url: https://receiver.example/weather-notify
 ```
 
-`source-root` 是 `platform.endpoints.local-roots` 的本地目录引用；`target-root` 是相对于 endpoint.writeRoot 的允许交付子树。请求 `sourceRoot` 必须匹配路由引用，`targetPath` 必须等于 `target-root` 或位于其下；不自动改写请求路径。XML `type` / JSON `sourceCode` 命中路由后校验 endpoint、启用状态、路径和版本；endpoint 仍须在调用方授权列表内。路由通知 URL 可省略并继承调用方 URL。禁用路由的新任务返回 400 `ROUTE_DISABLED`，配置不完整返回 `ROUTE_NOT_CONFIGURED`。
+`source-root` 是 `platform.endpoints.local-roots` 的本地目录引用。网页推送绑定的 `target-root` 是已存在的 FTP 绝对目录，旧相对路由按 `endpoint.writeRoot` 解释。请求 `sourceRoot` 必须匹配路由引用，解析后的 `targetPath` 必须等于允许的目标或位于其下。对于绝对绑定，JSON 可填写绝对 `targetPath`，相对路径优先按连接已有写入根解释，连接未设写入根时按绑定目录解释。XML `type` / JSON `sourceCode` 命中路由后校验 endpoint、启用状态、路径和版本，endpoint 仍须在调用方授权列表内。路由通知 URL 可省略并继承调用方 URL，网页路径修改沿用原主机和端口。禁用路由的新任务返回 400 `ROUTE_DISABLED`，配置不完整返回 `ROUTE_NOT_CONFIGURED`。
 
-旧 `xml-routes: {type: endpointId}` 与直接指定 endpoint 的 JSON 请求继续可用，源根引用和目标范围沿用 endpoint 修订、通知继承调用方；新任务保存 `legacy-1` 快照。新旧路由同名时 `routes` 优先。完整快照含 callerId、type、启用状态、版本、实际源目录、目标范围、endpoint 修订及通知 URL，与任务同事务保存。重放先按原规范请求及原 endpoint 比较，之后路由改名、改目标/通知或停用均不能改变原任务；历史任务快照为空时继续使用原 endpoint 修订、源根和通知字段。
+直接指定 endpoint 的 JSON 请求可沿用 endpoint 修订的源根引用和目标范围，通知继承调用方配置。完整快照含 callerId、type、启用状态、版本、实际源目录、目标范围、endpoint 修订及通知 URL，与任务同事务保存。重放按原规范请求及原 endpoint 比较，之后路由改名、改目标或通知地址、停用均不会改变原任务。
+
+## 可选推送连接
+
+`GET /api/transfers/push-endpoints` 返回当前调用方范围内已启用且配置了推送目录的连接。可选的 `sourceCode` 命中路由时，列表只返回该路由指定的连接。`sourceRoot` 是可用于任务请求的源根引用。
+
+```json
+{"endpoints":[{"endpointId":"<uuid>","name":"联调目标","protocol":"FTP","sourceRoot":"source"}]}
+```
 
 ## 创建与重放
 
@@ -66,9 +70,9 @@ PULL 请求字段见 [来源配置](#pull-来源配置与源清单)和[用监听
 {"taskRecordId":"<uuid>","taskId":"job-001","accepted":true,"reused":false,"executionStatus":"QUEUED"}
 ```
 
-同一调用方和任务号、相同规范化业务内容返回 HTTP 200，`reused=true`，保留原配置修订和任务号。方向、endpoint、来源代码、路径或产品范围变化返回 409 `TASK_ID_CONFLICT`。产品顺序和 JSON 属性顺序不影响指纹；产品显示名参与比较。XML `type` 对应 JSON `sourceCode`，跨格式重放时需提供相同来源代码。配置编辑后重放原请求仍按原快照比较。受理事务失败返回 500，不返回 `accepted=true`。
+同一调用方和任务号、相同规范化业务内容返回 HTTP 200，`reused=true`，保留原配置修订和任务号。方向、endpoint、来源代码、路径或产品范围变化返回 409 `TASK_ID_CONFLICT`。产品顺序和 JSON 属性顺序不影响指纹。产品显示名参与比较。调度 XML 与 JSON 的回调合同不同，跨格式重复使用同一调用方和任务号返回 409。配置编辑后重放原请求仍按原快照比较。受理事务失败返回 500。
 
-错误体为 `{"code":"..."}`。常见状态：400 `INVALID_TASK` / `ENDPOINT_DISABLED`，401 `AUTH_REQUIRED`，403 `ENDPOINT_FORBIDDEN`，404 `TASK_NOT_FOUND`，409 `TASK_ID_CONFLICT`，413 `REQUEST_TOO_LARGE`（请求体超过 32 KiB），503 `ENGINE_NOT_READY` / `NOTIFICATION_NOT_CONFIGURED`。
+错误体为 `{"code":"..."}`。常见状态为 400 `INVALID_TASK` / `ENDPOINT_DISABLED` / `CALLER_REQUIRED`，403 `ENDPOINT_FORBIDDEN`，404 `TASK_NOT_FOUND`，409 `TASK_ID_CONFLICT`，413 `REQUEST_TOO_LARGE`（请求体超过 32 KiB），503 `ENGINE_NOT_READY` / `NOTIFICATION_NOT_CONFIGURED`。
 
 ## 查询与文件分页
 
@@ -123,9 +127,9 @@ platform:
         acceptance-seconds: 86400
 ```
 
-连接需设置 `readRoot` 和 `localTargetRef=delivery`；本机根目录应已存在且受操作系统权限保护。`scheduler` 和 `business` 在 `platform.transfers.callers` 配置独立令牌、允许的 endpoint 与固定通知 URL。交付通知发往 `business` 的固定 URL；尚未产生源版本的整单接入/执行失败使用任务调用方的通知 URL。
+连接需设置 `readRoot` 和 `localTargetRef=delivery`；本机根目录应已存在且受操作系统权限保护。`scheduler` 和 `business` 在 `platform.transfers.callers` 分别配置允许的 endpoint 与固定通知 URL。交付通知发往 `business` 的固定 URL；尚未产生源版本的整单接入/执行失败使用任务调用方的通知 URL。
 
-`sourcePath` 相对连接 `readRoot`，必须处于来源 `source-path` 或其子路径；`targetPath` 必须等于来源和连接的交付引用。`scan-depth=0`（默认）表示该路径本身是单元；`1..8` 表示在范围内第几层匹配单元，使用标准文件名 glob。PACKAGE_DIR 递归保留目录、空目录和文件，不解压压缩文件；FILE 直接复制普通文件。业务单元上限 10000，单元内文件及目录合计上限 100000、递归层级上限 32，超限明确失败。
+`sourcePath` 相对连接 `readRoot`，必须处于来源 `source-path` 或其子路径。`/` 表示连接读取根，须使用目录扫描。`targetPath` 必须等于来源和连接的交付引用。`scan-depth=0`（默认）将该路径本身作为单元，`1..8` 在指定层级匹配单元，`-1` 递归匹配 `FILE` 单元。发现时使用标准文件名 glob。PACKAGE_DIR 递归保留目录、空目录和文件，不解压压缩文件；FILE 直接复制普通文件。业务单元上限 10000，单元内文件及目录合计上限 100000、递归层级上限 32，超限明确失败。
 
 未配置 `ready-name` 时按完整、间隔达到 `observation-seconds` 的相同观察累计稳定次数；部分扫描失败不会累计。默认 3 次/60 秒只是来源就绪约定，不能证明上游没有漏生产。配置完成标记时按该信号判断；同时有清单时，标记必须绑定清单的 SHA-256。BASIC 无清单时记录 `SIZE_MTIME_SET / WEAK`，无法发现所有同大小同修改时间覆盖。HASH 缺少基准保持 `WAITING_SOURCE`，不降级。
 
@@ -164,7 +168,9 @@ PACKAGE_DIR 的清单位于 `单元路径/manifest-name`；FILE 的清单为 `�
 
 技术检查通过后，发布意图先落库，再优先同文件系统移动到 `pending/transferId/`；无法原子移动时校验复制结果，最后写 `.sharing-complete`。标记内容依次为 transferId、固定观察清单 SHA-256（每项一行）。**接收方必须忽略缺少有效标记的目录。** `access-base` 只允许有主机名的 HTTP(S)/SMB 映射，不接受 `C:/...`、`file://...` 充当业务访问位置；应用不实现该映射的读取服务，业务可达性须部署联调验证。
 
-每个交付只生成一份固定 `PULL_RESULT` 通知；关联多个任务时所有任务都能查询该通知。成功内容示意：
+### 历史拉取任务的 JSON 通知与验收
+
+本节适用于升级前按旧配置受理的拉取任务。每个交付只生成一份固定 `PULL_RESULT` 通知；关联多个任务时所有任务都能查询该通知。成功内容示意：
 
 ```json
 {"notificationId":"<uuid>","taskRecordId":"<首次任务 uuid>","taskId":"job-002","stage":"PULL_RESULT","result":"TECHNICALLY_PASSED","transferId":"<uuid>","sourceVersion":"<64 位摘要>","unitType":"PACKAGE_DIR","versionBasis":"MANIFEST_SHA256","versionStrength":"STRONG","totalFiles":1,"totalBytes":123,"controlFiles":2,"controlBytes":256,"validationLevel":"HASH","dataLocation":"smb://business-share/weather/pending/<transferId>/","completionMarker":".sharing-complete","files":[{"path":"nested/a.bin","size":123,"expectedHash":"<源基准>","actualHash":"<落盘摘要>"}]}
@@ -172,13 +178,13 @@ PACKAGE_DIR 的清单位于 `单元路径/manifest-name`；FILE 的清单为 `�
 
 失败通知 `result=FAILED`，包含原因，不带有效 `dataLocation` 或 `validationLevel`，不启动业务验收。发布结果不明保持 `PUBLISHING / PUBLICATION_UNKNOWN` 并核对已保存意图；不能贸然发失败通知。通知 ACK 仍按上节回显原 notificationId 和 taskRecordId，丢 ACK 仅补原通知。
 
-接收方使用自己的 Bearer 令牌发送 `POST /api/sharing/pull/confirmations`，请求同样限制 32 KiB、拒绝未知字段：
+接收方调用 `POST /api/sharing/pull/confirmations`。配置了多个调用方时，请求通过 `X-Caller-Id` 指定接收方名称。请求限制 32 KiB，并拒绝未知字段。
 
 ```json
 {"transferId":"<uuid>","sourceVersion":"<通知中的完整摘要>","result":"ACCEPTED"}
 ```
 
-失败回执用 `result=REJECTED`，且 `reason`（1..1000 字）与 `category`（1..100 字）必填，例如 `SOURCE_QUALITY` 或 `LOCAL_COPY_DAMAGED`；分类是接收方提供的业务说明，不自动触发重新下载。认证身份必须等于冻结的 `recipient-id`，并校验源版本、当前轮次及技术通过且已发布。通知 ACK 尚未到达也可验收。
+失败回执用 `result=REJECTED`，且 `reason`（1..1000 字）与 `category`（1..100 字）必填，例如 `SOURCE_QUALITY` 或 `LOCAL_COPY_DAMAGED`；分类是接收方提供的业务说明，不自动触发重新下载。调用方名称必须等于冻结的 `recipient-id`，并校验源版本、当前轮次及技术通过且已发布。通知 ACK 尚未到达也可验收。
 
 成功响应为 HTTP 200：`{"received":true,"transferId":"...","outcome":"RECEIVED"}`。相同内容重复为 `DUPLICATE`；旧轮次为 `HISTORICAL`（只记历史）。错误版本、未发布交付或矛盾终态为 409 `CONFIRMATION_CONFLICT`，冲突记录先提交，原状态不覆盖；伪造接收方 403 `RECIPIENT_FORBIDDEN`，未知交付 404 `TRANSFER_NOT_FOUND`。同源不同版本仍可分别验收。
 

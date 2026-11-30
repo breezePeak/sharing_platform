@@ -1,6 +1,5 @@
 package com.siwei.transfer;
 
-import com.siwei.endpoint.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Timestamp;
@@ -14,10 +13,11 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ConsoleQueryService {
     public static final int PAGE_SIZE = 25;
-    private static final String TASK = "SELECT t.id,t.external_task_id,t.endpoint_id,t.listener_id,t.listener_revision,t.trigger_type,t.caller_id,"
+    private static final String TASK = "SELECT t.id,t.external_task_id,t.listener_id,t.listener_revision,t.trigger_type,t.caller_id,"
             + "t.direction,t.status,t.phase,t.acceptance_status,t.error_type,t.error_detail,t.created_at,t.updated_at,t.next_run_at,t.attempts,"
             + "t.current_file,t.read_only_recheck,t.reconcile_attempts,t.push_publish_intent,t.push_target_root,t.push_source_root,t.push_manifest_sha256,"
-            + "t.pull_scan_complete,(t.pull_config IS NOT NULL) AS has_pull_config,r.name AS endpoint_name,r.protocol,r.host,r.port,r.revision,"
+            + "t.pull_scan_complete,"
+            + "(cast(t.pull_config AS json)->>'xmlFeedbackUrl') IS NOT NULL AS pull_center_callback,r.name AS endpoint_name,r.protocol,r.host,r.port,r.revision,"
             + "r.read_root,r.write_root,cast(t.push_route_snapshot AS json)->>'version' AS route_version,"
             + "cast(t.pull_config AS json)->>'recipientId' AS recipient_id,cast(t.pull_config AS json)->>'targetRef' AS target_ref,"
             + "coalesce(cast(t.pull_config AS json)->>'requestPath',cast(t.canonical_request AS json)->>'sourcePath') AS source_path,"
@@ -28,11 +28,15 @@ public class ConsoleQueryService {
 
     private final PullStore db;
     private final PullListenerService listeners;
-    private final PullSettings pulls;
     private final TransferSettings transfers;
+    private final PushRouteService pushRoutes;
+    private final PushCallbackService pushCallbacks;
 
-    public ConsoleQueryService(PullStore db, PullListenerService listeners, PullSettings pulls, TransferSettings transfers) {
-        this.db = db; this.listeners = listeners; this.pulls = pulls; this.transfers = transfers;
+    public ConsoleQueryService(PullStore db, PullListenerService listeners,
+                               TransferSettings transfers, PushRouteService pushRoutes,
+                               PushCallbackService pushCallbacks) {
+        this.db = db; this.listeners = listeners;
+        this.transfers = transfers; this.pushRoutes = pushRoutes; this.pushCallbacks = pushCallbacks;
     }
 
     @Transactional(readOnly = true)
@@ -50,39 +54,55 @@ public class ConsoleQueryService {
     }
 
     @Transactional(readOnly = true)
+    public Map<String, Object> taskSummary() {
+        var row = new LinkedHashMap<>(db.one(
+                "SELECT count(*) FILTER (WHERE status IN ('QUEUED','RUNNING','WAITING_FEEDBACK')) AS active,"
+                + "count(*) FILTER (WHERE status IN ('RECONCILING','WAITING_ACCEPTANCE','WAITING_SOURCE')) AS attention,"
+                + "count(*) FILTER (WHERE status IN ('FAILED','REJECTED')) AS failed "
+                + "FROM transfer_task"));
+        var notices = db.one("SELECT count(*) FILTER (WHERE status='NEEDS_ATTENTION') AS pending_notices FROM transfer_notification");
+        row.put("pending_notices", notices.get("pending_notices"));
+        return row;
+    }
+
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> connections() {
+        return db.rows("SELECT e.id,r.name,r.protocol,r.write_root "
+                + "FROM endpoint e JOIN endpoint_revision r ON r.endpoint_id=e.id AND r.revision=e.revision ORDER BY r.name,e.id");
+    }
+
+    @Transactional(readOnly = true)
     public Map<String, Object> configuration() {
-        var sources = new ArrayList<Map<String, Object>>();
-        for (var entry : new TreeMap<>(pulls.getSources()).entrySet()) {
-            var s = entry.getValue();
-            var row = new LinkedHashMap<String, Object>();
-            row.put("id", entry.getKey()); row.put("endpoint", s.getEndpointId()); row.put("path", s.getSourcePath());
-            row.put("unit", s.getUnitType()); row.put("validation", s.getValidation()); row.put("target", s.getTargetRef());
-            row.put("recipient", s.getRecipientId()); row.put("callers", s.getCallerIds());
-            row.put("revisions", db.one("SELECT count(*) AS total FROM pull_source_revision WHERE source_id=?", entry.getKey()).get("total"));
-            try { listeners.validateConfiguredSource(entry.getKey()); row.put("valid", true); }
-            catch (RuntimeException error) { row.put("valid", false); }
-            sources.add(row);
+        Map<String, String> endpointNames = new HashMap<>();
+        Map<String, String> endpointWriteRoots = new HashMap<>();
+        for (var ep : connections()) {
+            endpointNames.put((String) ep.get("id"), (String) ep.get("name"));
+            endpointWriteRoots.put((String) ep.get("id"), (String) ep.get("write_root"));
         }
         var routes = new ArrayList<Map<String, Object>>();
-        var recipients = new ArrayList<Map<String, Object>>();
-        for (var entry : new TreeMap<>(transfers.getCallers()).entrySet()) {
-            var caller = entry.getValue();
-            recipients.add(Map.of("caller", entry.getKey(), "endpoints", caller.getEndpointIds(),
-                    "configured", validNotification(caller.getNotificationUrl())));
-            for (var item : new TreeMap<>(caller.getRoutes()).entrySet()) {
-                var route = item.getValue();
+        var callbackRows = new ArrayList<Map<String, Object>>();
+        for (String caller : new TreeSet<>(transfers.getCallers().keySet())) {
+            var callback = pushCallbacks.form(caller);
+            if (!"".equals(callback.get("notifyOrigin"))) callbackRows.add(callback);
+            for (var item : pushRoutes.list(caller).entrySet()) {
+                var entry = item.getValue();
+                var route = entry.route;
                 var row = new LinkedHashMap<String, Object>();
-                row.put("caller", entry.getKey()); row.put("type", item.getKey()); row.put("version", route.getVersion());
-                row.put("endpoint", route.getEndpointId()); row.put("source", route.getSourceRoot()); row.put("target", route.getTargetRoot());
-                row.put("enabled", route.isEnabled()); row.put("configured", validNotification(
-                        route.getNotificationUrl() == null ? caller.getNotificationUrl() : route.getNotificationUrl()));
+                row.put("caller", caller); row.put("type", item.getKey()); row.put("version", route.getVersion());
+                row.put("editVersion", entry.editVersion);
+                row.put("endpointName", endpointNames.getOrDefault(route.getEndpointId(), route.getEndpointId()));
+                row.put("source", route.getSourceRoot());
+                row.put("target", PushRouteService.displayDestination(endpointWriteRoots.get(route.getEndpointId()), route.getTargetRoot()));
+                row.put("enabled", route.isEnabled());
                 routes.add(row);
             }
         }
-        return Map.of("sources", sources, "routes", routes, "recipients", recipients);
+        String center = pushCallbacks.centerCaller();
+        Map<String, Object> centerRow = center == null || !pushCallbacks.centerCandidates().contains(center) ? Map.of() : pushCallbacks.centerForm(center);
+        return Map.of("pullRoutes", listeners.pullRoutes(), "routes", routes, "centerCallback", centerRow, "callbackRows", callbackRows);
     }
 
-    private static boolean validNotification(String value) {
+    static boolean validNotification(String value) {
         if (value == null) return false;
         try {
             var url = java.net.URI.create(value);
@@ -103,18 +123,18 @@ public class ConsoleQueryService {
         sql.append(" ORDER BY t.created_at DESC,t.id LIMIT ? OFFSET ?");
         args.add(PAGE_SIZE + 1); args.add((long) PAGE_SIZE * page);
         var rows = db.rows(sql.toString(), args.toArray());
-        for (var row : rows) status(row);
+        for (var row : rows) status(row, false);
         return rows;
     }
 
     @Transactional(readOnly = true)
     public Map<String, Object> task(String id) {
         var row = require(TASK + "WHERE t.id=?", id);
-        status(row);
+        status(row, true);
         return row;
     }
 
-    private void status(Map<String, Object> row) {
+    private void status(Map<String, Object> row, boolean details) {
         String id = (String) row.get("id");
         boolean push = "PUSH".equals(row.get("direction"));
         Map<String, Object> totals = push
@@ -137,11 +157,13 @@ public class ConsoleQueryService {
                 : Boolean.TRUE.equals(row.get("pull_scan_complete")) && number(units, "unresolved") == 0;
         row.putAll(totals);
         row.put("known", known);
+        row.put("notices", notices);
+        row.put("display", label(row, push, units, notices));
+        if (!details) return;
         BigDecimal bytes = decimal(totals, "bytes");
         row.put("percent", known && bytes.signum() > 0
                 ? decimal(totals, "sent").multiply(BigDecimal.valueOf(100)).divide(bytes, 0, RoundingMode.DOWN).min(BigDecimal.valueOf(100)).intValue()
                 : null);
-        row.put("notices", notices);
         row.put("sampled_at", Instant.now());
         row.put("publication_attention", Set.of("RECONCILING", "WAITING_SOURCE").contains(row.get("status"))
                 && number(row, "reconcile_attempts") >= TransferJpa.RECONCILE_LIMIT && !Boolean.TRUE.equals(row.get("read_only_recheck")));
@@ -153,7 +175,7 @@ public class ConsoleQueryService {
                 : "WAITING_SOURCE".equals(row.get("status")) && number(units, "publishing") > 0));
         row.put("source_wait", null);
         if (!push) {
-            var active = db.rows("SELECT x.current_file,x.attempts,x.error_type FROM pull_task_unit u JOIN pull_transfer x ON x.id=u.transfer_id "
+            var active = db.rows("SELECT x.current_file,x.attempts FROM pull_task_unit u JOIN pull_transfer x ON x.id=u.transfer_id "
                     + "WHERE u.task_id=? AND x.status IN ('DOWNLOADING','PUBLISHING') ORDER BY x.claimed_at DESC NULLS LAST,x.id LIMIT 1", id);
             if (!active.isEmpty()) {
                 var file = active.get(0);
@@ -163,7 +185,6 @@ public class ConsoleQueryService {
             var waits = db.rows("SELECT source_path,error_type FROM pull_task_unit WHERE task_id=? AND transfer_id IS NULL AND error_type IS NOT NULL ORDER BY source_path LIMIT 1", id);
             row.put("source_wait", waits.isEmpty() ? null : waits.get(0));
         }
-        row.put("display", label(row, push, units, notices));
     }
 
     private static String label(Map<String, Object> task, boolean push, Map<String, Object> units, Map<String, Object> notices) {
@@ -172,9 +193,11 @@ public class ConsoleQueryService {
         if (!push && number(units, "failed") > 0 && Set.of("RUNNING", "WAITING_SOURCE", "WAITING_ACCEPTANCE").contains(status))
             return "部分单元失败，其他单元处理中";
         if ("WAITING_ACCEPTANCE".equals(status)) return "下载及技术检查通过，待平台验收";
+        if ("WAITING_FEEDBACK".equals(status) && Boolean.TRUE.equals(task.get("pull_center_callback"))) return "文件清单已固定，等待中心确认";
         if ("WAITING_SOURCE".equals(status)) return "等待源数据就绪";
         if ("REJECTED".equals(task.get("acceptance_status"))) return "平台验收拒绝";
-        if ("SUCCEEDED".equals(status) && push && number(notices, "pending") > 0) return "交付成功，完成通知待送达";
+        if ("SUCCEEDED".equals(status) && (push || "NOTIFYING".equals(phase)) && number(notices, "pending") > 0)
+            return "交付成功，完成通知待送达";
         if ("RUNNING".equals(status)) {
             if ("VERIFYING".equals(phase)) return "目标核验中";
             if ("PUBLISHING".equals(phase)) return "发布中";
@@ -199,15 +222,15 @@ public class ConsoleQueryService {
             if ("PUSH".equals(direction)) return db.rows("SELECT product_id,product_path,product_name FROM transfer_product "
                     + "WHERE task_id=? ORDER BY position LIMIT ? OFFSET ?", id, PAGE_SIZE + 1, offset);
             return db.rows("SELECT u.source_path,u.status AS unit_status,u.error_type AS unit_error,x.id AS transfer_id,x.source_version,x.version_basis,"
-                    + "x.status,x.acceptance_status,x.error_type,x.acceptance_reason,x.data_location,x.published_at,x.created_at,x.attempts "
+                    + "x.status,x.acceptance_status,x.error_type,x.acceptance_reason,x.data_location,x.published_at "
                     + "FROM pull_task_unit u LEFT JOIN pull_transfer x ON x.id=u.transfer_id WHERE u.task_id=? "
                     + "ORDER BY u.source_path LIMIT ? OFFSET ?", id, PAGE_SIZE + 1, offset);
         }
         if ("PULL".equals(direction)) return db.rows("SELECT f.transfer_id,f.relative_path,f.size_bytes,f.downloaded_bytes AS effective_bytes,"
                 + "f.verified,f.expected_hash,f.actual_hash FROM pull_task_unit u JOIN pull_file f ON f.transfer_id=u.transfer_id "
                 + "WHERE u.task_id=? ORDER BY f.transfer_id,f.relative_path LIMIT ? OFFSET ?", id, PAGE_SIZE + 1, offset);
-        return db.rows("SELECT product_id,relative_path,size_bytes,effective_uploaded_bytes AS effective_bytes,verified,sha256 AS expected_hash,"
-                + "upload_traffic_bytes,readback_bytes FROM transfer_file WHERE task_id=? ORDER BY product_id,relative_path LIMIT ? OFFSET ?",
+        return db.rows("SELECT product_id,relative_path,size_bytes,effective_uploaded_bytes AS effective_bytes,verified,sha256 AS expected_hash "
+                + "FROM transfer_file WHERE task_id=? ORDER BY product_id,relative_path LIMIT ? OFFSET ?",
                 id, PAGE_SIZE + 1, offset);
     }
 

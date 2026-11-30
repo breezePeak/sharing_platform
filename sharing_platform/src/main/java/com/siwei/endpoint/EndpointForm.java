@@ -13,7 +13,6 @@ public class EndpointForm {
     @NotBlank @Size(max = 100) @Pattern(regexp = "[^\\p{Cntrl}]+") public String username;
     @NotNull public Auth auth = Auth.PASSWORD;
     @Size(max = 4096) public String password = "";
-    @Size(max = 100) public String keyFile;
     @Size(max = 100) public String fingerprint;
     @Size(max = 1000) public String readRoot;
     @Size(max = 1000) public String writeRoot;

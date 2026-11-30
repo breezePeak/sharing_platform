@@ -3,105 +3,432 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>任务详情 · 数据共享平台</title>
+  <title>任务详情 · 应急数据共享平台</title>
+  <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
   <script defer th:src="@{/js/task-refresh.js}"></script>
 </head>
 <body>
-<header th:replace="~{fragments :: navigation}"></header>
-<main>
-  <div class="page-header">
-    <div><h1 th:text="${task.external_task_id}"></h1><p th:text="|${task.id} · ${task.direction} · ${task.trigger_type}|"></p></div>
-    <a class="button button-secondary" th:href="@{/tasks}">任务列表</a>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button th:replace="~{fragments :: menuButton}"></button>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <span>监控运维</span>
+          <span class="breadcrumb-sep">/</span>
+          <a th:href="@{/tasks}">任务中心</a>
+          <span class="breadcrumb-sep">/</span>
+          <span class="breadcrumb-current mono" th:text="${task.external_task_id}">任务详情</span>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <a class="btn btn-secondary" th:href="@{/tasks}">返回任务列表</a>
+      </div>
+    </header>
+
+    <main class="page-body">
+      <div class="page-intro">
+        <div>
+          <div class="node-title-row">
+            <span class="dir-tag" th:classappend="|dir-${task.direction}|" th:text="${ui.direction(task.direction)}">推送</span>
+            <span class="proto-tag" th:classappend="|proto-${task.protocol}|" th:text="${task.protocol}">FTP</span>
+            <h1 class="mono" th:text="${task.external_task_id}">TASK-001</h1>
+          </div>
+          <p class="page-subtitle">
+            <span>内部编号</span>
+            <code th:text="${task.id}"></code>
+            <button type="button" class="copy-btn" th:attr="data-copy=${task.id}" title="复制内部任务编号" aria-label="复制内部任务编号">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>
+            <span class="meta-divider">·</span>
+            <span th:text="|触发方式：${ui.trigger(task.trigger_type)}|"></span>
+          </p>
+        </div>
+      </div>
+
+      <!-- 实时进度与状态卡片（自动局部刷新） -->
+      <section class="card" th:attr="data-status-url=@{/tasks/{id}/status(id=${task.id})},data-refresh-ms=${refresh}">
+        <div class="card-body">
+          <div th:fragment="summary" data-task-summary>
+            <div class="status-banner">
+              <div class="status-banner-main">
+                <span class="badge badge-dot"
+                      th:classappend="${ui.taskTone(task.status, task.acceptance_status, task.notices.pending)}"
+                      th:text="${ui.taskStatus(task.status)}">执行中</span>
+                <h2 class="status-headline" th:text="${ui.taskDisplay(task.display)}">状态结论</h2>
+              </div>
+              <div class="btn-group">
+                <span class="badge tone-neutral" th:text="|阶段：${ui.phase(task.phase)}|"></span>
+                <span class="badge" th:if="${task.direction == 'PULL' && !task.pull_center_callback}"
+                      th:classappend="${ui.tone(task.acceptance_status)}"
+                      th:text="|验收：${ui.acceptance(task.acceptance_status)}|"></span>
+              </div>
+            </div>
+
+            <!-- 4 列核心进度指标 -->
+            <div class="metric-strip">
+              <div class="metric-tile">
+                <span class="metric-tile-label">业务数据总量</span>
+                <th:block th:if="${task.known}">
+                  <span class="metric-tile-value" th:text="|${ui.bytes(task.bytes)} · ${task.files} 个文件|"></span>
+                  <span class="metric-tile-sub mono" th:text="|精确 ${ui.exactBytes(task.bytes)} B|"></span>
+                </th:block>
+                <span class="metric-tile-sub" th:unless="${task.known}">扫描或预检查中，待确定总量</span>
+              </div>
+
+              <div class="metric-tile">
+                <span class="metric-tile-label">已传输 / 已验证</span>
+                <span class="metric-tile-value" th:text="|${ui.bytes(task.sent)}（${task.sent_files} 个）|"></span>
+                <span class="metric-tile-sub" th:text="|已验证 ${ui.bytes(task.verified_bytes)}（${task.verified_files} 个）|"></span>
+                <span class="metric-tile-sub" th:if="${task.direction == 'PUSH'}"
+                      th:text="|回读 ${ui.bytes(task.readback)} · 重传 ${ui.bytes(task.retransmitted)}|"></span>
+              </div>
+
+              <div class="metric-tile">
+                <span class="metric-tile-label">通知与闭环</span>
+                <span class="metric-tile-value"
+                      th:text="${task.notices.total == 0 ? '暂无通知' : (task.notices.pending == 0 ? '已全部确认' : '待确认 ' + task.notices.pending + '/' + task.notices.total)}"></span>
+                <span class="metric-tile-sub"
+                      th:style="${task.notices.failed > 0 ? 'color: var(--danger-fg); font-weight: 600;' : null}"
+                      th:text="${task.pull_center_callback ? '待人工处理 ' + task.notices.failed + ' 条' : '待人工处理 ' + task.notices.failed + ' 条 · 验收 ' + ui.acceptance(task.acceptance_status)}"></span>
+              </div>
+
+              <div class="metric-tile">
+                <span class="metric-tile-label">耗时与采样</span>
+                <span class="metric-tile-value" th:text="|${ui.duration(task.elapsed)} · 第 ${task.attempts} 次尝试|"></span>
+                <span class="metric-tile-sub mono" th:text="|取样 ${ui.time(task.sampled_at)}|"></span>
+              </div>
+            </div>
+
+            <!-- 业务传输进度条（仅在总量已知且大于 0 时渲染） -->
+            <div class="progress-block" th:if="${task.percent != null}">
+              <div class="progress-head">
+                <span>业务字节传输进度<span th:if="${task.current_file != null}"> · 当前文件 <code th:text="${task.current_file}"></code></span></span>
+                <strong th:text="|${task.percent}%|">0%</strong>
+              </div>
+              <progress class="bar" max="100" th:value="${task.percent}" aria-label="已传输业务字节比例"></progress>
+            </div>
+
+            <div class="kv-item" th:if="${task.percent == null && task.current_file != null}" style="margin: 8px 0;">
+              <span class="kv-label">当前处理文件</span>
+              <span class="kv-val"><code th:text="${task.current_file}"></code></span>
+            </div>
+
+            <div class="cell-sub mono" style="margin-top: 8px;"
+                 th:text="|创建时间 ${ui.time(task.created_at)} · 最后更新 ${ui.time(task.updated_at)}|"></div>
+
+            <!-- 异常、等待源、核对超限告警区 -->
+            <div class="alert alert-danger" th:if="${task.error_type != null}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              <div>
+                <strong class="mono" th:text="${task.error_type}">ERROR</strong>
+                <span th:if="${!#strings.isEmpty(task.error_detail)}" th:text="| — ${task.error_detail}|"></span>
+                <div th:if="${!task.recheck}" style="margin-top: 2px;">请结合下方文件、单元或通知记录定位具体异常项后再处置。</div>
+              </div>
+            </div>
+
+            <div class="alert alert-warning" th:if="${task.source_wait != null}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <div>
+                等待源就绪：<code th:text="${task.source_wait.source_path}"></code>
+                （<span class="mono" th:text="${task.source_wait.error_type}"></span>）
+              </div>
+            </div>
+
+            <div class="alert alert-warning" th:if="${task.publication_attention}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <div>自动核对已到上限，等待操作员核对发布证据。</div>
+            </div>
+
+            <div class="alert alert-info"
+                 th:if="${!task.publication_attention && (task.status == 'WAITING_SOURCE' || task.status == 'RECONCILING')}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <div th:text="|下次自动检查时间：${ui.time(task.next_run_at)}|"></div>
+            </div>
+          </div>
+
+          <div class="alert alert-warning" data-refresh-warning hidden role="status">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>状态暂未刷新，正在显示上次取得的数据。</span>
+          </div>
+
+          <div style="margin-top: 14px;" th:if="${task.recheck}">
+            <form method="post" class="inline-form" th:action="@{/tasks/{id}/recheck(id=${task.id})}">
+              <input type="hidden" name="_csrf" th:value="${csrfToken}">
+              <input type="hidden" name="nonce" th:value="${operationNonce}">
+              <button type="submit" class="btn btn-primary">核对发布结果</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 执行快照（历史锁定配置） -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">执行快照</h2>
+            <span class="badge tone-neutral">任务创建时锁定，不受后续配置变更影响</span>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="kv-grid">
+            <div class="kv-item">
+              <span class="kv-label">远端连接节点</span>
+              <span class="kv-val">
+                <strong th:text="${task.endpoint_name}"></strong>
+                <span class="proto-tag" th:classappend="|proto-${task.protocol}|" th:text="${task.protocol}"></span>
+                <span class="num" style="color: var(--text-muted);" th:text="|v${task.revision}|"></span>
+              </span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">目标主机与端口</span>
+              <span class="kv-val mono" th:text="|${task.host}:${task.port}|"></span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">调用方 / 来源标识</span>
+              <span class="kv-val" th:text="|${task.caller_id} · ${task.source}|"></span>
+            </div>
+
+            <div class="kv-item" th:if="${task.listener_id != null}">
+              <span class="kv-label">关联拉取监听</span>
+              <span class="kv-val">
+                <a th:href="@{/config/listeners/{id}/runs(id=${task.listener_id})}"
+                   th:text="|监听 ${ui.shortId(task.listener_id)} · v${task.listener_revision}|"></a>
+              </span>
+            </div>
+
+            <th:block th:if="${task.direction == 'PUSH'}">
+              <div class="kv-item">
+                <span class="kv-label">路由版本 / 本地源根</span>
+                <span class="kv-val" th:text="|${task.route_version ?: '未记录'} · ${task.push_source_root ?: '未记录'}|"></span>
+              </div>
+              <div class="kv-item">
+                <span class="kv-label">目标目录 / 写入根</span>
+                <span class="kv-val mono" th:text="|${task.push_target_root ?: task.requested_target}（根 ${task.write_root ?: '未记录'}）|"></span>
+              </div>
+              <div class="kv-item kv-full" th:if="${task.push_manifest_sha256 != null}">
+                <span class="kv-label">固定清单 SHA-256</span>
+                <span class="kv-val">
+                  <code th:text="${task.push_manifest_sha256}"></code>
+                  <button type="button" class="copy-btn" th:attr="data-copy=${task.push_manifest_sha256}" title="复制 SHA-256" aria-label="复制 SHA-256">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </span>
+              </div>
+            </th:block>
+
+            <th:block th:if="${task.direction == 'PULL'}">
+              <div class="kv-item">
+                <span class="kv-label">远端读取根 / 源范围</span>
+                <span class="kv-val mono" th:text="|${task.read_root ?: '未记录'} · ${task.source_path ?: '未记录'}|"></span>
+              </div>
+              <div class="kv-item">
+                <span class="kv-label">落地引用 / 接收方</span>
+                <span class="kv-val" th:text="|${task.target_ref ?: '未记录'} · ${task.recipient_id ?: '未记录'}|"></span>
+              </div>
+            </th:block>
+          </div>
+        </div>
+      </section>
+
+      <!-- 明细 Tab 切换 -->
+      <nav class="tabs-nav" aria-label="任务明细">
+        <a class="tab-link" th:attr="aria-current=${view == 'files' ? 'page' : null}"
+           th:href="@{/tasks/{id}(id=${task.id},view='files')}">文件清单</a>
+        <a class="tab-link" th:attr="aria-current=${view == 'units' ? 'page' : null}"
+           th:href="@{/tasks/{id}(id=${task.id},view='units')}"
+           th:text="${task.direction == 'PUSH' ? '产品列表' : '拉取单元'}">产品列表</a>
+        <a class="tab-link" th:attr="aria-current=${view == 'timeline' ? 'page' : null}"
+           th:href="@{/tasks/{id}(id=${task.id},view='timeline')}">通知、回执与操作</a>
+      </nav>
+
+      <!-- 明细数据表 -->
+      <section class="card">
+        <div class="card-body" th:if="${#lists.isEmpty(rows)}" style="text-align: center; color: var(--text-muted); padding: 32px;">
+          暂无明细记录。
+        </div>
+
+        <!-- 视图 1：文件清单 -->
+        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'files'}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>相对路径</th>
+                <th th:text="${task.direction == 'PUSH' ? '所属产品' : '交付编号'}">所属产品</th>
+                <th>有效传输 / 文件大小</th>
+                <th>核验状态</th>
+                <th>内容摘要 (SHA-256)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="row : ${rows}">
+                <td class="mono" style="font-weight: 600;" th:text="${row.relative_path}"></td>
+                <td class="mono" th:text="${task.direction == 'PUSH' ? row.product_id : ui.shortId(row.transfer_id)}"
+                    th:title="${task.direction == 'PUSH' ? row.product_id : row.transfer_id}"></td>
+                <td class="num">
+                  <div th:text="|${ui.bytes(row.effective_bytes)} / ${ui.bytes(row.size_bytes)}|"></div>
+                  <div class="cell-sub mono" th:text="|${ui.exactBytes(row.effective_bytes)} / ${ui.exactBytes(row.size_bytes)} B|"></div>
+                </td>
+                <td>
+                  <span class="badge badge-dot"
+                        th:classappend="${row.verified ? 'tone-success' : 'tone-neutral'}"
+                        th:text="${row.verified ? '已验证' : '未验证'}"></span>
+                </td>
+                <td>
+                  <div class="cell-stack" th:if="${row.expected_hash != null || row['actual_hash'] != null}">
+                    <div class="cell-sub mono" th:if="${row.expected_hash != null}">
+                      <span>预期</span>
+                      <code th:text="${#strings.abbreviate(row.expected_hash, 18)}" th:title="${row.expected_hash}"></code>
+                      <button type="button" class="copy-btn" th:attr="data-copy=${row.expected_hash}" title="复制预期 SHA-256" aria-label="复制预期 SHA-256">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      </button>
+                    </div>
+                    <div class="cell-sub mono" th:if="${row['actual_hash'] != null}">
+                      <span>实际</span>
+                      <code th:text="${#strings.abbreviate(row['actual_hash'], 18)}" th:title="${row['actual_hash']}"></code>
+                      <button type="button" class="copy-btn" th:attr="data-copy=${row['actual_hash']}" title="复制实际 SHA-256" aria-label="复制实际 SHA-256">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <span th:if="${row.expected_hash == null && row['actual_hash'] == null}" style="color: var(--text-muted);">-</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 视图 2A：推送产品列表 -->
+        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'units' && task.direction == 'PUSH'}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>产品名称</th>
+                <th>产品编号</th>
+                <th>产品目录路径</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="row : ${rows}">
+                <td style="font-weight: 600;" th:text="${row.product_name ?: row.product_id}"></td>
+                <td class="mono" th:text="${row.product_id}"></td>
+                <td><code th:text="${row.product_path}"></code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 视图 2B：拉取单元列表 -->
+        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'units' && task.direction == 'PULL'}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>源路径</th>
+                <th th:text="${task.pull_center_callback ? '执行状态' : '执行 / 验收状态'}">执行状态</th>
+                <th>交付与版本</th>
+                <th>发布位置 / 备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="row : ${rows}">
+                <td class="mono" style="font-weight: 600;" th:text="${row.source_path}"></td>
+                <td>
+                  <div class="btn-group">
+                    <span class="badge badge-dot"
+                          th:classappend="${ui.tone(row.status ?: row.unit_status)}"
+                          th:text="${ui.taskStatus(row.status ?: row.unit_status)}"></span>
+                    <span class="badge" th:unless="${task.pull_center_callback}"
+                          th:classappend="${ui.tone(row.acceptance_status)}"
+                          th:text="${ui.acceptance(row.acceptance_status)}"></span>
+                  </div>
+                  <div class="cell-sub mono" th:if="${row.error_type != null || row.unit_error != null}"
+                       style="color: var(--danger-fg);" th:text="${row.error_type ?: row.unit_error}"></div>
+                </td>
+                <td>
+                  <th:block th:if="${row.transfer_id != null}">
+                    <div class="mono" style="font-size: 12px;" th:title="${row.transfer_id}" th:text="|交付 ${ui.shortId(row.transfer_id)}|"></div>
+                    <div class="cell-sub" th:text="|${row.version_basis} · ${row.source_version}|"></div>
+                  </th:block>
+                  <span th:if="${row.transfer_id == null}" style="color: var(--text-muted);">-</span>
+                </td>
+                <td>
+                  <div th:if="${row.data_location != null}">
+                    <code th:text="${row.data_location}"></code>
+                    <div class="cell-sub mono" th:text="|发布于 ${ui.time(row.published_at)}|"></div>
+                  </div>
+                  <div class="cell-sub" th:if="${row.acceptance_reason != null}" th:text="${row.acceptance_reason}"></div>
+                  <span th:if="${row.data_location == null && row.acceptance_reason == null}" style="color: var(--text-muted);">-</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 视图 3：通知、回执与运维操作时间线 -->
+        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'timeline'}">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>发生时间</th>
+                <th>类别 / 事件</th>
+                <th>状态</th>
+                <th>关联与说明</th>
+                <th class="col-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr th:each="row : ${rows}">
+                <td class="mono" style="font-size: 12px; color: var(--text-secondary);" th:text="${ui.time(row.happened)}"></td>
+                <td>
+                  <div class="btn-group">
+                    <span class="badge tone-neutral" th:text="${ui.noticeKind(row.kind)}"></span>
+                    <strong th:text="${ui.noticeEvent(row.event)}"></strong>
+                  </div>
+                </td>
+                <td>
+                  <span class="badge badge-dot"
+                        th:classappend="${ui.tone(row.status)}"
+                        th:text="${ui.noticeStatus(row.status)}"></span>
+                  <div class="cell-sub" th:if="${row.kind == 'NOTICE'}" th:text="|发送尝试 ${row.attempts} 次|"></div>
+                </td>
+                <td>
+                  <div class="cell-sub mono" style="margin:0;" th:title="${row.id}">
+                    <span th:text="|编号 ${ui.shortId(row.id)}|"></span>
+                    <span th:if="${row.transfer_id != null}" th:text="|· 交付 ${ui.shortId(row.transfer_id)}|"></span>
+                  </div>
+                  <div class="cell-sub" th:if="${row.reason != null}" th:text="${row.reason}"></div>
+                </td>
+                <td class="col-right">
+                  <form method="post" class="inline-form"
+                        th:if="${row.kind == 'NOTICE' && (row.status == 'NEEDS_ATTENTION' || row.status == 'RETRY_WAIT')}"
+                        th:action="@{/tasks/{id}/notifications/{notice}/resend(id=${task.id},notice=${row.id})}">
+                    <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                    <input type="hidden" name="nonce" th:value="${operationNonce}">
+                    <button type="submit" class="btn btn-secondary btn-sm">补发原通知</button>
+                  </form>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 明细分页 -->
+      <nav class="pagination-bar" aria-label="明细分页" th:if="${!#lists.isEmpty(rows) || page > 0}">
+        <span class="num" th:text="|第 ${page + 1} 页|">第 1 页</span>
+        <div class="btn-group">
+          <a class="btn btn-secondary btn-sm" th:if="${page > 0}"
+             th:href="@{/tasks/{id}(id=${task.id},view=${view},page=${page - 1})}">上一页</a>
+          <a class="btn btn-secondary btn-sm" th:if="${more}"
+             th:href="@{/tasks/{id}(id=${task.id},view=${view},page=${page + 1})}">下一页</a>
+        </div>
+      </nav>
+    </main>
   </div>
-  <section class="panel" th:attr="data-status-url=@{/tasks/{id}/status(id=${task.id})},data-refresh-ms=${refresh}">
-    <div xmlns:th="http://www.thymeleaf.org" th:fragment="summary" data-task-summary>
-  <h2 th:text="${task.display}"></h2>
-  <p th:text="|执行 ${task.status} · 阶段 ${task.phase} · 验收 ${task.acceptance_status}|"></p>
-  <p th:text="|通知待确认 ${task.notices.pending}/${task.notices.total} · 需处理 ${task.notices.failed}|"></p>
-  <p th:unless="${task.known}">扫描或预检查中，待确定总量</p>
-  <p th:if="${task.known}" th:text="|共 ${task.files} 个文件 · ${task.bytes} 字节|"></p>
-  <progress th:if="${task.percent != null}" max="100" th:value="${task.percent}" aria-label="已传输业务字节比例"></progress>
-  <p th:text="|已传输 ${task.sent_files} 个文件、${task.sent} 字节 · 已验证 ${task.verified_files} 个文件、${task.verified_bytes} 字节|"></p>
-  <p th:if="${task.direction == 'PUSH'}" th:text="|回读流量 ${task.readback} 字节 · 重传流量 ${task.retransmitted} 字节|"></p>
-  <p th:if="${task.current_file != null}" th:text="|当前文件 ${task.current_file}|"></p>
-  <p th:if="${task.status == 'RUNNING'}">速度未知</p>
-  <p th:text="|开始 ${task.created_at} · 耗时 ${task.elapsed} 秒 · 当前尝试 ${task.attempts}|"></p>
-  <p th:text="|任务更新时间 ${task.updated_at} · 状态取样 ${task.sampled_at}|"></p>
-  <p th:if="${task.error_type != null}" th:text="|${task.error_type} ${task.error_detail ?: ''}|"></p>
-  <p th:if="${task.error_type != null && !task.recheck}">查看对应文件、单元或通知记录后再处置。</p>
-  <p th:if="${task.source_wait != null}" th:text="|${task.source_wait.source_path} · ${task.source_wait.error_type}|"></p>
-  <p th:if="${task.publication_attention}">自动核对已到上限，等待操作员核对发布证据。</p>
-  <p th:if="${!task.publication_attention && (task.status == 'WAITING_SOURCE' || task.status == 'RECONCILING')}"
-     th:text="|下次检查 ${task.next_run_at}|"></p>
 </div>
-    <p data-refresh-warning hidden role="status">状态暂未刷新，正在显示上次取得的数据。</p>
-    <form method="post" th:if="${task.recheck}" th:action="@{/tasks/{id}/recheck(id=${task.id})}">
-      <input type="hidden" name="_csrf" th:value="${csrfToken}">
-      <input type="hidden" name="nonce" th:value="${operationNonce}">
-      <button class="button-secondary">核对发布结果</button>
-    </form>
-  </section>
-  <section class="panel">
-    <h2>执行快照</h2>
-    <p th:text="|${task.endpoint_name} · ${task.protocol} · ${task.host} · 端口 ${task.port} · 连接版本 ${task.revision}|"></p>
-    <p th:text="|调用方 ${task.caller_id} · 来源 ${task.source}|"></p>
-    <p th:if="${task.listener_id != null}">
-      <a th:href="@{/config/listeners/{id}/runs(id=${task.listener_id})}"
-         th:text="|监听 ${task.listener_id} · 版本 ${task.listener_revision}|"></a>
-    </p>
-    <div th:if="${task.direction == 'PUSH'}">
-      <p th:text="|路由版本 ${task.route_version ?: '历史记录未保存'} · 本地源 ${task.push_source_root ?: '未记录'}|"></p>
-      <p th:text="|目标 ${task.push_target_root ?: task.requested_target} · 写入根 ${task.write_root ?: '未记录'}|"></p>
-      <p th:if="${task.push_manifest_sha256 != null}">固定清单 SHA-256 <code th:text="${task.push_manifest_sha256}"></code></p>
-    </div>
-    <p th:if="${task.direction == 'PULL'}"
-       th:text="|读取根 ${task.read_root ?: '未记录'} · 源范围 ${task.source_path ?: '未记录'} · 落地引用 ${task.target_ref ?: '未记录'} · 接收方 ${task.recipient_id ?: '未记录'}|"></p>
-  </section>
-  <nav class="actions console-tabs" aria-label="任务明细">
-    <a class="button button-secondary" th:attr="aria-current=${view == 'files' ? 'page' : null}" th:href="@{/tasks/{id}(id=${task.id},view='files')}">文件</a>
-    <a class="button button-secondary" th:attr="aria-current=${view == 'units' ? 'page' : null}" th:href="@{/tasks/{id}(id=${task.id},view='units')}" th:text="${task.direction == 'PUSH' ? '产品' : '拉取单元'}"></a>
-    <a class="button button-secondary" th:attr="aria-current=${view == 'timeline' ? 'page' : null}" th:href="@{/tasks/{id}(id=${task.id},view='timeline')}">通知、回执与操作</a>
-  </nav>
-  <section class="panel">
-    <p th:if="${#lists.isEmpty(rows)}">暂无明细。</p>
-    <article class="console-detail" th:each="row : ${rows}">
-      <div th:if="${view == 'files'}">
-        <h3 th:text="${row.relative_path}"></h3>
-        <p th:text="|${task.direction == 'PUSH' ? row.product_id : row.transfer_id} · ${row.effective_bytes}/${row.size_bytes} 字节 · ${row.verified ? '已验证' : '未验证'}|"></p>
-        <p th:if="${row.expected_hash != null}">预期 SHA-256 <code th:text="${row.expected_hash}"></code></p>
-        <p th:if="${row['actual_hash'] != null}">实际 SHA-256 <code th:text="${row['actual_hash']}"></code></p>
-      </div>
-      <div th:if="${view == 'units' && task.direction == 'PUSH'}">
-        <h3 th:text="${row.product_name ?: row.product_id}"></h3><p th:text="|${row.product_id} · ${row.product_path}|"></p>
-      </div>
-      <div th:if="${view == 'units' && task.direction == 'PULL'}">
-        <h3 th:text="${row.source_path}"></h3>
-        <p th:text="|${row.status ?: row.unit_status} · 验收 ${row.acceptance_status ?: '未开始'} · ${row.error_type ?: (row.unit_error ?: '无错误')}|"></p>
-        <p th:if="${row.transfer_id != null}" th:text="|交付 ${row.transfer_id} · ${row.version_basis} · 版本 ${row.source_version}|"></p>
-        <p th:if="${row.data_location != null}" th:text="|发布于 ${row.published_at} · ${row.data_location}|"></p>
-        <p th:if="${row.acceptance_reason != null}" th:text="${row.acceptance_reason}"></p>
-      </div>
-      <div th:if="${view == 'timeline'}">
-        <h3 th:text="|${row.kind} · ${row.event}|"></h3>
-        <p th:text="|${row.happened} · ${row.status} · ${row.id}|"></p>
-        <p th:if="${row.transfer_id != null}" th:text="|交付 ${row.transfer_id}|"></p>
-        <p th:if="${row.reason != null}" th:text="${row.reason}"></p>
-        <p th:if="${row.kind == 'NOTICE'}" th:text="|发送尝试 ${row.attempts}|"></p>
-        <form method="post" th:if="${row.kind == 'NOTICE' && (row.status == 'NEEDS_ATTENTION' || row.status == 'RETRY_WAIT')}"
-              th:action="@{/tasks/{id}/notifications/{notice}/resend(id=${task.id},notice=${row.id})}">
-          <input type="hidden" name="_csrf" th:value="${csrfToken}">
-          <input type="hidden" name="nonce" th:value="${operationNonce}">
-          <button class="button-secondary">补发原通知</button>
-        </form>
-      </div>
-    </article>
-  </section>
-  <nav class="actions" aria-label="明细分页">
-    <a class="button button-secondary" th:if="${page > 0}" th:href="@{/tasks/{id}(id=${task.id},view=${view},page=${page - 1})}">上一页</a>
-    <span th:text="|第 ${page + 1} 页|"></span>
-    <a class="button button-secondary" th:if="${more}" th:href="@{/tasks/{id}(id=${task.id},view=${view},page=${page + 1})}">下一页</a>
-  </nav>
-</main>
 </body>
 </html>

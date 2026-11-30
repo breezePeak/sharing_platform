@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>回调地址 · 应急数据共享平台</title>
+  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
+</head>
+<body>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+  <div class="app-main">
+    <header class="topbar"><div class="topbar-left">
+      <button th:replace="~{fragments :: menuButton}"></button>
+      <nav class="breadcrumb" aria-label="面包屑">
+        <a th:href="@{/config/routes#callbacks}">路由配置</a><span class="breadcrumb-sep">/</span><span class="breadcrumb-current">回调地址</span>
+      </nav>
+    </div></header>
+    <main class="page-body">
+      <div class="page-intro"><div>
+        <h1 th:text="${center == true ? '配置中心回调' : '配置回调地址'}">配置回调地址</h1>
+        <p class="page-subtitle" th:unless="${center == true}" th:text="${caller}"></p>
+      </div></div>
+      <div class="alert alert-danger form-container" role="alert" th:if="${validationMessage}" th:text="${validationMessage}"></div>
+      <form method="get" class="card form-container card-body" th:if="${center == true && #lists.size(centerCandidates) > 1}"
+            th:action="@{/config/routes/center/edit}">
+        <label for="center-config">已登记的中心配置</label>
+        <select id="center-config" name="caller" required>
+          <option value="">请选择</option>
+          <option th:each="option : ${centerCandidates}" th:value="${option}" th:text="${option}" th:selected="${option == caller}"></option>
+        </select>
+        <button type="submit" class="btn btn-secondary">查看地址</button>
+      </form>
+      <p class="alert alert-warning form-container" th:if="${center == true && #lists.isEmpty(centerCandidates)}">
+        请先登记中心平台回调主机及预检、完成回调地址。</p>
+      <form method="post" class="card form-container" th:if="${caller != null}"
+            th:action="${center == true} ? @{/config/routes/center} : @{/config/push/callbacks}">
+        <input type="hidden" name="_csrf" th:value="${csrfToken}">
+        <input type="hidden" name="caller" th:value="${caller}">
+        <input type="hidden" name="callbackVersion" th:value="${callbackVersion}">
+        <input type="hidden" th:if="${jsonOnly == true}" name="jsonOnly" value="true">
+        <div class="form-block">
+          <div class="form-grid">
+            <div class="field field-full" th:unless="${jsonOnly == true}">
+              <label class="field-label" for="feedback-path">任务单预检回调</label>
+              <input id="feedback-path" type="url" class="mono" name="feedbackPath" th:value="${feedbackAddress}" th:disabled="${feedbackOrigin.isEmpty()}" maxlength="1000" placeholder="例如：http://127.0.0.1:8787/doAsk">
+              <span class="field-help" th:if="${feedbackOrigin.isEmpty()}">未登记回调主机</span>
+            </div>
+            <div class="field field-full" th:unless="${jsonOnly == true}">
+              <label class="field-label" for="completion-path">任务单完成回调</label>
+              <input id="completion-path" type="url" class="mono" name="completionPath" th:value="${completionAddress}" th:disabled="${completionOrigin.isEmpty()}" maxlength="1000" placeholder="例如：http://127.0.0.1:8787/doComplete">
+              <span class="field-help" th:if="${completionOrigin.isEmpty()}">未登记回调主机</span>
+            </div>
+            <div class="field field-full" th:unless="${center == true}">
+              <label class="field-label" for="notify-path">JSON 接口推送回调</label>
+              <input id="notify-path" type="url" class="mono" name="notifyPath" th:value="${notifyAddress}" th:disabled="${notifyOrigin.isEmpty()}" maxlength="1000" placeholder="例如：http://127.0.0.1:8787/notify">
+              <span class="field-help" th:text="${notifyOrigin.isEmpty() ? '未登记回调主机' : '平台将 JSON 推送任务的预检和完成结果发送到此地址。'}"></span>
+            </div>
+          </div>
+          <p class="field-help">填写完整地址，协议、主机和端口沿用已登记地址。留空恢复部署配置。</p>
+        </div>
+        <div class="form-actions-bar">
+          <a class="btn btn-secondary" th:href="@{/config/routes#callbacks}">取消</a>
+          <button class="btn btn-primary" type="submit" th:disabled="${jsonOnly == true && notifyOrigin.isEmpty()}">保存回调</button>
+        </div>
+      </form>
+    </main>
+  </div>
+</div>
+</body>
+</html>

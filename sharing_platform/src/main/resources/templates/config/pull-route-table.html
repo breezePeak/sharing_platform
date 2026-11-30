@@ -1,0 +1,52 @@
+<section xmlns:th="http://www.thymeleaf.org" th:fragment="table" class="card route-section" id="pull-config" aria-labelledby="pull-config-title">
+  <div class="card-header">
+    <h2 class="card-title" id="pull-config-title">拉取配置</h2>
+    <a class="btn btn-primary btn-sm" th:href="@{/config/routes/pull/new}">新增拉取配置</a>
+  </div>
+  <p class="card-body" th:if="${#lists.isEmpty(pullRoutes)}">暂无拉取配置。</p>
+  <div class="table-wrap" th:unless="${#lists.isEmpty(pullRoutes)}">
+    <table class="data-table table-single-line">
+      <thead><tr>
+        <th>规则名称</th><th>来源连接</th><th>FTP 监听目录</th><th>本地落地目录</th>
+        <th>中心任务类型</th><th>扫描周期</th><th>启停</th><th class="col-right">操作</th>
+      </tr></thead>
+      <tbody>
+        <tr th:each="row : ${pullRoutes}">
+          <td th:text="${row.name}"></td>
+          <td><span th:text="${row.endpoint_name}"></span> <span class="cell-inline-sub" th:text="${row.protocol}"></span></td>
+          <td><code th:text="${row.directory ?: '未配置'}"></code></td>
+          <td><code th:text="${row.local ?: '未配置'}"></code></td>
+          <td><code th:text="${row.task_type}"></code></td>
+          <td th:text="${row.period_seconds == null ? '—' : row.period_seconds + ' 秒'}"></td>
+          <td><span class="badge badge-dot" th:classappend="${row.enabled ? 'tone-success' : 'tone-neutral'}"
+                    th:text="${row.id == null ? '未设置监听' : (row.enabled ? '启用' : '停用')}"></span></td>
+          <td class="col-right">
+            <a class="btn btn-secondary btn-sm" th:href="${row.id == null}
+                 ? @{/config/routes/pull/new(legacySource=${row.source_id})} : @{/config/routes/pull/{id}/edit(id=${row.id})}">编辑</a>
+            <th:block th:if="${row.id != null}">
+              <form class="inline-form" method="post" th:action="@{/config/listeners/{id}/toggle(id=${row.id})}">
+                <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                <input type="hidden" name="editVersion" th:value="${row.edit_version}">
+                <button type="submit" class="btn btn-secondary btn-sm" th:text="${row.enabled ? '停用' : '启用'}"></button>
+              </form>
+              <form class="inline-form" method="post" th:action="@{/config/listeners/{id}/run(id=${row.id})}">
+                <input type="hidden" name="_csrf" th:value="${csrfToken}">
+                <button type="submit" class="btn btn-secondary btn-sm">手动扫描</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" th:href="@{/config/listeners/{id}/runs(id=${row.id})}">运行记录</a>
+            </th:block>
+            <form class="inline-form" method="post" th:id="|archive-pull-${rowStat.index}|"
+                  th:action="${row.id == null} ? @{/config/routes/pull/source/archive} : @{/config/routes/pull/{id}/archive(id=${row.id})}">
+              <input type="hidden" name="_csrf" th:value="${csrfToken}">
+              <input type="hidden" name="editVersion" th:value="${row.edit_version}">
+              <input type="hidden" name="sourceId" th:if="${row.id == null}" th:value="${row.source_id}">
+              <button type="submit" class="btn btn-secondary btn-sm" th:attr="data-confirm-form=|archive-pull-${rowStat.index}|"
+                      data-confirm-title="删除拉取配置" data-confirm-message="删除后停止该规则的扫描，已创建的任务、文件和运行记录会保留。"
+                      data-confirm-label="删除">删除</button>
+            </form>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>

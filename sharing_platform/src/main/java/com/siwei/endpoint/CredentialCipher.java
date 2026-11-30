@@ -1,18 +1,21 @@
 package com.siwei.endpoint;
 
+import com.siwei.config.DatabaseProperties;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Base64;
 import javax.crypto.Cipher;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.stereotype.Component;
 
 @Component
 public class CredentialCipher {
-    private final EndpointSettings settings;
-    public CredentialCipher(EndpointSettings settings) { this.settings = settings; }
+    private final String databasePassword;
+    public CredentialCipher(DatabaseProperties database) { this.databasePassword = database.getPassword(); }
 
     public String encrypt(String value, String revisionId) {
         byte[] nonce = new byte[12]; new SecureRandom().nextBytes(nonce);
@@ -30,17 +33,19 @@ public class CredentialCipher {
             return new String(cipher(Cipher.DECRYPT_MODE, Base64.getDecoder().decode(parts[0]), revision.id)
                     .doFinal(Base64.getDecoder().decode(parts[1])), StandardCharsets.UTF_8);
         } catch (GeneralSecurityException | IllegalArgumentException | IndexOutOfBoundsException e) {
-            throw new IllegalStateException("凭据解密失败，请核对外置主密钥");
+            throw new IllegalStateException("连接密码无法读取，请重新保存连接密码");
         }
     }
 
     private Cipher cipher(int mode, byte[] nonce, String revisionId) throws GeneralSecurityException {
-        byte[] key;
-        try { key = Base64.getDecoder().decode(settings.getMasterKey()); }
-        catch (IllegalArgumentException e) { throw new IllegalArgumentException("必须配置 32 字节 Base64 外置主密钥"); }
-        if (key.length != 32) throw new IllegalArgumentException("必须配置 32 字节 Base64 外置主密钥");
+        if (databasePassword == null || databasePassword.isBlank()) throw new IllegalArgumentException("数据库密码未配置");
+        var spec = new PBEKeySpec(databasePassword.toCharArray(), nonce, 100_000, 256);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+        try {
+            byte[] key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+            try { cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce)); }
+            finally { java.util.Arrays.fill(key, (byte) 0); }
+        } finally { spec.clearPassword(); }
         cipher.updateAAD(revisionId.getBytes(StandardCharsets.UTF_8));
         return cipher;
     }

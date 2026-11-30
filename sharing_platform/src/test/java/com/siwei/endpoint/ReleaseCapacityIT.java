@@ -67,10 +67,7 @@ class ReleaseCapacityIT {
 
     private static Endpoint endpoint(ProtocolServers server, EndpointRevision.Protocol protocol) {
         var settings = new EndpointSettings();
-        byte[] key = new byte[32];
-        new SecureRandom().nextBytes(key);
-        settings.setMasterKey(Base64.getEncoder().encodeToString(key));
-        var cipher = new CredentialCipher(settings);
+        var cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
         EndpointRevision revision = new EndpointRevision();
         revision.id = UUID.randomUUID().toString();
         revision.protocol = protocol; revision.host = "127.0.0.1"; revision.port = server.port;
@@ -78,7 +75,7 @@ class ReleaseCapacityIT {
         revision.secret = cipher.encrypt(ProtocolServers.PASSWORD, revision.id);
         revision.fingerprint = server.fingerprint; revision.readRoot = "/";
         revision.timeoutSeconds = 15; revision.passive = true; revision.isolatedFtpRoot = true;
-        return new Endpoint(new RemoteFileClientFactory(cipher, settings), revision);
+        return new Endpoint(new RemoteFileClientFactory(cipher), revision);
     }
 
     private static final class Endpoint {

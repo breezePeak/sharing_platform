@@ -1,50 +1,100 @@
 <!DOCTYPE html>
 <html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
 <body>
-<header class="site-header" th:fragment="navigation">
-  <div class="header-inner">
-    <div class="header-left">
-      <a class="brand" th:href="@{/services}">
-        <span class="brand-icon" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="12 2 2 7 12 12 22 7 12 2"/>
-            <polyline points="2 17 12 22 22 17"/>
-            <polyline points="2 12 12 17 22 12"/>
+
+<!-- 左侧固定深色导航栏 -->
+<th:block th:fragment="sidebar">
+  <div class="sidebar-backdrop" data-sidebar-backdrop></div>
+  <aside class="app-sidebar" aria-label="主导航">
+    <a class="sidebar-brand" th:href="@{/services}">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 7h11M12 4l3 3-3 3"/>
+          <path d="M20 17H9M12 14l-3 3 3 3"/>
+        </svg>
+      </span>
+      <span class="brand-meta">
+        <span class="brand-name">应急数据共享平台</span>
+        <span class="brand-sub">DATA EXCHANGE</span>
+      </span>
+    </a>
+
+    <nav class="sidebar-nav" aria-label="功能菜单">
+      <div class="nav-group">
+        <span class="nav-group-label">监控运维</span>
+        <a class="nav-link" th:href="@{/services}"
+           th:classappend="${ui != null && ui.navActive(currentPath, 'services')} ? ' is-active'"
+           th:attr="aria-current=${ui != null && ui.navActive(currentPath, 'services') ? 'page' : null}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/>
           </svg>
-        </span>
-        <span class="brand-text-wrap">
-          <span>应急数据共享平台</span>
-          <span class="brand-badge">CONSOLE</span>
-        </span>
-      </a>
-      <nav class="main-nav" aria-label="主要导航">
-        <a th:href="@{/services}">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>
-          </svg>
-          <span>当前服务</span>
+          <span>运行态势</span>
         </a>
-        <a th:href="@{/config}">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
-          </svg>
-          <span>平台配置</span>
-        </a>
-        <a th:href="@{/tasks}">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <a class="nav-link" th:href="@{/tasks}"
+           th:classappend="${ui != null && ui.navActive(currentPath, 'tasks')} ? ' is-active'"
+           th:attr="aria-current=${ui != null && ui.navActive(currentPath, 'tasks') ? 'page' : null}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
           </svg>
-          <span>任务记录</span>
+          <span>任务中心</span>
         </a>
-      </nav>
+      </div>
+
+      <div class="nav-group">
+        <span class="nav-group-label">资源配置</span>
+        <a class="nav-link" th:href="@{/config/endpoints}"
+           th:classappend="${ui != null && ui.navActive(currentPath, 'endpoints')} ? ' is-active'"
+           th:attr="aria-current=${ui != null && ui.navActive(currentPath, 'endpoints') ? 'page' : null}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="7" rx="1.8"/><rect x="2" y="14" width="20" height="7" rx="1.8"/>
+            <line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/>
+          </svg>
+          <span>连接管理</span>
+        </a>
+        <a class="nav-link" th:href="@{/config/routes}"
+           th:classappend="${ui != null && ui.navActive(currentPath, 'routes')} ? ' is-active'"
+           th:attr="aria-current=${ui != null && ui.navActive(currentPath, 'routes') ? 'page' : null}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/>
+            <path d="M8.5 6H15.5M6 8.5V14a4 4 0 0 0 4 4h5.5"/>
+          </svg>
+          <span>路由配置</span>
+        </a>
+      </div>
+    </nav>
+
+    <div class="sidebar-footer">
+      <span>传输协议</span>
+      <span class="sidebar-proto-tags">FTP · FTPS · SFTP</span>
     </div>
-    <div class="header-status" aria-label="引擎运行态势">
-      <span class="engine-pill">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span>FTP / SFTP ENGINE · ONLINE</span>
-      </span>
-    </div>
+  </aside>
+</th:block>
+
+<!-- 窄屏导航展开按钮 -->
+<button th:fragment="menuButton" type="button" class="menu-toggle" data-sidebar-toggle aria-label="切换导航菜单">
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+  </svg>
+</button>
+
+<!-- 统一操作确认弹窗 -->
+<dialog th:fragment="confirmModal" id="confirm-modal" class="modal-dialog" aria-labelledby="confirm-modal-title">
+  <div class="modal-header">
+    <span class="modal-icon-warn" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+        <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+      </svg>
+    </span>
+    <h3 id="confirm-modal-title" data-modal-title>确认操作</h3>
   </div>
-</header>
+  <div class="modal-body" data-modal-message></div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
+    <button type="button" class="btn btn-danger" data-modal-confirm>确认</button>
+  </div>
+</dialog>
+
 </body>
 </html>

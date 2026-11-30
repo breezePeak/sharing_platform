@@ -10,7 +10,6 @@ public class TransferSettings {
     private Map<String, Caller> callers = new HashMap<>();
     private int workers = 2;
     private int notificationAttempts = 5;
-    private boolean provisionalXmlEnabled;
     private boolean pushIntakeEnabled = true;
     private boolean allowZeroByteFiles;
     private Set<String> temporarySuffixes = new HashSet<>(Set.of(".tmp", ".part", ".crdownload"));
@@ -21,8 +20,6 @@ public class TransferSettings {
     public void setWorkers(int workers) { this.workers = workers; }
     public int getNotificationAttempts() { return notificationAttempts; }
     public void setNotificationAttempts(int notificationAttempts) { this.notificationAttempts = notificationAttempts; }
-    public boolean isProvisionalXmlEnabled() { return provisionalXmlEnabled; }
-    public void setProvisionalXmlEnabled(boolean provisionalXmlEnabled) { this.provisionalXmlEnabled = provisionalXmlEnabled; }
     public boolean isPushIntakeEnabled() { return pushIntakeEnabled; }
     public void setPushIntakeEnabled(boolean pushIntakeEnabled) { this.pushIntakeEnabled = pushIntakeEnabled; }
     public boolean isAllowZeroByteFiles() { return allowZeroByteFiles; }
@@ -31,21 +28,19 @@ public class TransferSettings {
     public void setTemporarySuffixes(Set<String> temporarySuffixes) { this.temporarySuffixes = temporarySuffixes; }
 
     public static class Caller {
-        private String token;
         private Set<String> endpointIds = new HashSet<>();
-        private Map<String, String> xmlRoutes = new HashMap<>();
         private Map<String, Route> routes = new HashMap<>();
-        private String notificationUrl;
-        public String getToken() { return token; }
-        public void setToken(String token) { this.token = token; }
+        private String notificationUrl, xmlFeedbackUrl, xmlCompletionUrl;
         public Set<String> getEndpointIds() { return endpointIds; }
         public void setEndpointIds(Set<String> endpointIds) { this.endpointIds = endpointIds; }
-        public Map<String, String> getXmlRoutes() { return xmlRoutes; }
-        public void setXmlRoutes(Map<String, String> xmlRoutes) { this.xmlRoutes = xmlRoutes; }
         public Map<String, Route> getRoutes() { return routes; }
         public void setRoutes(Map<String, Route> routes) { this.routes = routes; }
         public String getNotificationUrl() { return notificationUrl; }
         public void setNotificationUrl(String notificationUrl) { this.notificationUrl = notificationUrl; }
+        public String getXmlFeedbackUrl() { return xmlFeedbackUrl; }
+        public void setXmlFeedbackUrl(String value) { xmlFeedbackUrl = value; }
+        public String getXmlCompletionUrl() { return xmlCompletionUrl; }
+        public void setXmlCompletionUrl(String value) { xmlCompletionUrl = value; }
     }
 
     public static class Route {

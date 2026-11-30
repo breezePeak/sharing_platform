@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>拉取配置 · 应急数据共享平台</title>
+  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <script defer th:src="@{/js/console.js}"></script>
+</head>
+<body>
+<div class="app-shell">
+  <th:block th:replace="~{fragments :: sidebar}"></th:block>
+  <div class="app-main">
+    <header class="topbar"><div class="topbar-left">
+      <button th:replace="~{fragments :: menuButton}"></button>
+      <nav class="breadcrumb" aria-label="面包屑">
+        <a th:href="@{/config/routes#pull-config}">路由配置</a><span class="breadcrumb-sep">/</span>
+        <span class="breadcrumb-current">拉取配置</span>
+      </nav>
+    </div></header>
+    <main class="page-body">
+      <div class="page-intro"><h1 th:text="${routeId == null ? '新增拉取配置' : '编辑拉取配置'}"></h1></div>
+      <div class="alert alert-danger form-container" role="alert" th:if="${validationMessage}" th:text="${validationMessage}"></div>
+      <form class="card form-container" method="post" th:object="${source}"
+            th:action="${routeId == null} ? @{/config/routes/pull} : @{/config/routes/pull/{id}(id=${routeId})}">
+        <input type="hidden" name="_csrf" th:value="${csrfToken}">
+        <input type="hidden" name="legacySource" th:if="${legacySource != null}" th:value="${legacySource}">
+        <input type="hidden" name="editVersion" th:value="${editVersion}">
+        <div class="form-block"><div class="form-grid">
+          <div class="field"><label class="field-label" for="route-name">规则名称</label>
+            <input id="route-name" name="name" th:value="${routeName}" maxlength="100" required></div>
+          <div class="field"><label class="field-label" for="endpointId">来源连接</label>
+            <input type="hidden" th:if="${routeId != null || legacySource != null}" name="endpointId" th:value="*{endpointId}">
+            <select th:field="*{endpointId}" th:disabled="${routeId != null || legacySource != null}" required>
+              <option value="">请选择连接</option>
+              <option th:each="ep : ${endpoints}" th:value="${ep.id}" th:text="|${ep.name} · ${ep.protocol}|"></option>
+            </select></div>
+          <div class="field"><label class="field-label" for="sourcePath">FTP 监听目录</label>
+            <input th:field="*{sourcePath}" class="mono" maxlength="1000" pattern="/.*" placeholder="/data/pull-inbox" required></div>
+          <div class="field"><label class="field-label" for="targetRef">本地落地目录</label>
+            <select th:field="*{targetRef}" required>
+              <option value="">请选择已登记的目录</option>
+              <option th:each="root : ${localRoots}" th:value="${root.key}" th:text="${root.value}"></option>
+            </select></div>
+          <div class="field"><label class="field-label" for="accessBase">交付访问地址</label>
+            <input th:field="*{accessBase}" class="mono" maxlength="1000" placeholder="smb://server/share/folder" required></div>
+          <div class="field"><label class="field-label" for="taskType">中心任务类型</label>
+            <input th:field="*{taskType}" class="mono" maxlength="100" placeholder="PULL"></div>
+          <div class="field"><label class="field-label" for="period">扫描周期（秒）</label>
+            <input id="period" name="period" type="number" th:value="${period}" min="1" max="86400" required></div>
+          <div class="field"><label class="field-label" for="mode">首次扫描策略</label>
+            <input type="hidden" th:if="${initialized}" name="mode" th:value="${mode}">
+            <select id="mode" name="mode" th:disabled="${initialized}">
+              <option value="BASELINE_ONLY" th:selected="${mode == 'BASELINE_ONLY'}">仅拉取后续新增</option>
+              <option value="IMPORT_EXISTING" th:selected="${mode == 'IMPORT_EXISTING'}">导入已有文件</option>
+            </select></div>
+          <label class="check-card field-full"><input type="checkbox" name="enabled" value="true" th:checked="${enabled}"> 启用定时扫描</label>
+        </div></div>
+        <details class="form-block" th:open="${validationMessage != null}">
+          <summary>扫描与校验</summary>
+          <div class="form-grid">
+            <div class="field"><label class="field-label" for="unitType">数据单元</label>
+              <select th:field="*{unitType}"><option value="FILE">单文件</option><option value="PACKAGE_DIR">目录包</option></select></div>
+            <div class="field"><label class="field-label" for="scanDepth">扫描深度</label>
+              <select th:field="*{scanDepth}">
+                <option value="-1">包含子目录（单文件）</option><option value="0">指定目录本身</option>
+                <option th:each="depth : ${#numbers.sequence(1, 8)}" th:value="${depth}" th:text="|第 ${depth} 层|"></option>
+              </select></div>
+            <div class="field"><label class="field-label" for="filePattern">文件名规则</label>
+              <input th:field="*{filePattern}" maxlength="255" required></div>
+            <div class="field"><label class="field-label" for="validation">校验等级</label>
+              <select th:field="*{validation}"><option value="BASIC">基础校验</option><option value="HASH">哈希校验</option></select></div>
+            <div class="field"><label class="field-label" for="manifestName">清单文件名</label>
+              <input th:field="*{manifestName}" maxlength="100"></div>
+            <div class="field"><label class="field-label" for="readyName">就绪标记文件名</label>
+              <input th:field="*{readyName}" maxlength="100"></div>
+            <div class="field"><label class="field-label" for="stableObservations">稳定观察次数</label>
+              <input th:field="*{stableObservations}" type="number" min="1" required></div>
+            <div class="field"><label class="field-label" for="observationSeconds">观察间隔（秒）</label>
+              <input th:field="*{observationSeconds}" type="number" min="1" required></div>
+            <div class="field"><label class="field-label" for="minimumObservationSeconds">最小观察时长（秒）</label>
+              <input th:field="*{minimumObservationSeconds}" type="number" min="0" placeholder="120"></div>
+            <div class="field"><label class="field-label" for="callerIds">允许单次 API 拉取的调用方</label>
+              <select th:field="*{callerIds}" multiple>
+                <option th:each="caller : ${callers}" th:value="${caller.key}" th:text="${caller.key}"></option>
+              </select></div>
+          </div>
+        </details>
+        <div class="form-actions-bar">
+          <a class="btn btn-secondary" th:href="@{/config/routes#pull-config}">取消</a>
+          <button class="btn btn-primary" type="submit">保存拉取配置</button>
+        </div>
+      </form>
+    </main>
+  </div>
+</div>
+</body>
+</html>

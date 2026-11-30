@@ -7,10 +7,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Controller;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -48,17 +50,11 @@ class PageTest {
     }
 
     @Test
-    void configurationPageHasNoWriteEndpointYet() throws Exception {
+    void configurationRedirectDoesNotAcceptWrites() throws Exception {
         var visit = mvc.perform(get("/config")).andReturn();
         var session = (org.springframework.mock.web.MockHttpSession) visit.getRequest().getSession(false);
         String csrf = (String) session.getAttribute(com.siwei.web.EndpointCsrfFilter.TOKEN);
         mvc.perform(post("/config").session(session).param("_csrf", csrf)).andExpect(status().isMethodNotAllowed());
-    }
-
-    @Test
-    void businessApiIsClosedWithoutPretendingToAcceptTasks() throws Exception {
-        mvc.perform(post("/api/transfers/tasks")).andExpect(status().isNotFound());
-        mvc.perform(get("/api/transfers/tasks")).andExpect(status().isNotFound());
     }
 
     @Test
@@ -70,6 +66,7 @@ class PageTest {
         mvc.perform(get("/test/parameters").param("count", "invalid"))
                 .andExpect(status().isBadRequest()).andExpect(content().string(containsString("请求参数无效")));
         mvc.perform(get("/test/parameters")).andExpect(status().isBadRequest());
+        mvc.perform(get("/test/parameters").param("count", "1")).andExpect(status().isNoContent());
     }
 
     @Controller
@@ -80,8 +77,7 @@ class PageTest {
         }
 
         @GetMapping("/test/parameters")
-        String parameters(@RequestParam int count) {
-            return "overview";
-        }
+        @ResponseStatus(HttpStatus.NO_CONTENT)
+        void parameters(@RequestParam int count) { }
     }
 }
