@@ -298,6 +298,7 @@ class PullIT {
             }).when(clients).connect(any(EndpointRevision.class));
             Files.writeString(remoteRoot.resolve("north/new.bin"), "not published after deletion");
             int previousRuns = runCount(north);
+            clock.time.updateAndGet(time -> time.plusMillis(5));
             listeners.manual(north);
             pollListeners();
             try {
