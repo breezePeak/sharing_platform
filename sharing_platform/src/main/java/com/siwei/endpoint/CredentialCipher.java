@@ -1,6 +1,7 @@
 package com.siwei.endpoint;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -13,7 +14,9 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -23,11 +26,28 @@ public class CredentialCipher {
     private final Map<String, SecretKeySpec> keys = new HashMap<>();
     private final String legacyPassword;
 
-    public CredentialCipher(@Value("${ENDPOINT_CREDENTIAL_ACTIVE_KEY:}") String activeKey,
-                            @Value("${ENDPOINT_CREDENTIAL_KEYS:}") String keyring,
-                            @Value("${ENDPOINT_CREDENTIAL_LEGACY_PASSWORD:}") String legacyPassword) {
+    @Autowired
+    public CredentialCipher(Environment environment) {
+        String active = environment.getProperty("ENDPOINT_CREDENTIAL_ACTIVE_KEY", "");
+        String keyring = environment.getProperty("ENDPOINT_CREDENTIAL_KEYS", "");
+        boolean useLocalKey = active.isBlank() && keyring.isBlank()
+                && environment.acceptsProfiles(Profiles.of("(local | default) & !prod & !test"));
+        this.activeKey = useLocalKey ? "local" : active;
+        this.legacyPassword = environment.getProperty("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD",
+                useLocalKey ? environment.getProperty("spring.datasource.password", "") : "");
+        if (useLocalKey) {
+            Path home = Path.of(environment.getRequiredProperty("user.home"));
+            keys.put(activeKey, LocalCredentialKey.load(home, RANDOM));
+        } else loadKeyring(keyring);
+    }
+
+    public CredentialCipher(String activeKey, String keyring, String legacyPassword) {
         this.activeKey = activeKey;
         this.legacyPassword = legacyPassword;
+        loadKeyring(keyring);
+    }
+
+    private void loadKeyring(String keyring) {
         if (activeKey.isBlank() || keyring.isBlank())
             throw new IllegalStateException("必须配置 ENDPOINT_CREDENTIAL_ACTIVE_KEY 和 ENDPOINT_CREDENTIAL_KEYS");
         try {

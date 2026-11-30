@@ -28,8 +28,6 @@ cd sharing_platform
 $env:DB_URL = 'jdbc:postgresql://127.0.0.1:5432/sharing_platform'
 $env:DB_USERNAME = 'postgres'
 $env:DB_PASSWORD = Read-Host '数据库密码' -MaskInput
-$env:ENDPOINT_CREDENTIAL_ACTIVE_KEY = 'k1'
-$env:ENDPOINT_CREDENTIAL_KEYS = 'k1=' + (Read-Host '32 字节随机密钥的 Base64' -MaskInput)
 $env:TEST_DB_URL = 'jdbc:postgresql://127.0.0.1:5432/sharing_platform_test'
 $env:TEST_DB_USERNAME = 'postgres'
 $env:TEST_DB_PASSWORD = Read-Host '独立测试库密码' -MaskInput
@@ -37,7 +35,9 @@ $env:TEST_DB_PASSWORD = Read-Host '独立测试库密码' -MaskInput
 java -jar target/sharing_platform-1.0-SNAPSHOT.jar --spring.profiles.active=local
 ```
 
-本机专用 `sharing-platform-local.jar` 内置用当前 Windows 用户保护的数据库及推送配置，因此须在打包机器上用同一用户运行。升级后的 JAR 也需要提供活动凭据密钥。PostgreSQL 和 FileZilla 继续作为本机服务运行。从源码开发或部署普通构建产物时，按上面的外置配置方式启动。本机的 `.env.local.ps1` 与 `config/application.yml` 被 Git 忽略。
+本机首次启动且未配置凭据密钥时，应用生成随机密钥，保存在当前用户目录的 `.sharing-platform/endpoint.key`，之后启动复用。同一用户需要保留此文件以读取既有凭据。
+
+本机专用 `sharing-platform-local.jar` 内置用当前 Windows 用户保护的数据库及推送配置，因此须在打包机器上用同一用户运行。PostgreSQL 和 FileZilla 继续作为本机服务运行。从源码开发或部署普通构建产物时，按上面的外置配置方式启动。本机的 `.env.local.ps1` 与 `config/application.yml` 被 Git 忽略。
 
 Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只执行单元/页面测试，完整验收必须使用 `verify`，其后运行真实数据库集成测试。数据库不可达、迁移冲突或缺少配置时启动失败，不回退到其他数据库。
 
@@ -53,7 +53,7 @@ Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只�
 
 ## PR2 连接配置与探测
 
-FTP、FTPS 和 SFTP 都使用账号密码登录。连接密码由独立密钥以 AES-GCM 加密。启动前从部署密钥库提供密钥。历史密文迁移、密钥轮换与恢复步骤见 [单机部署和恢复](doc/deploy/single-node.md)。
+FTP、FTPS 和 SFTP 都使用账号密码登录。连接密码由独立密钥以 AES-GCM 加密。生产环境启动前从部署密钥库提供密钥。历史密文迁移、密钥轮换与恢复步骤见 [单机部署和恢复](doc/deploy/single-node.md)。
 
 连接可以新增、编辑、启停。已保存的登录密码留空保留，页面不回显。独立清除操作要求输入 `CLEAR`，创建无当前凭据的新版本。每次变更保留配置和凭据快照，历史任务继续引用已锁定的 `endpoint_revision.id`。过期检测结果明确标记。配置操作另记连接、版本、动作和时间，没有硬删除入口。
 

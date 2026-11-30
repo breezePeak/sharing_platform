@@ -5,10 +5,39 @@ import com.siwei.TestCredentialKeys;
 import com.siwei.protocol.ControlledPaths;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.env.MockEnvironment;
 import static org.assertj.core.api.Assertions.*;
 
 class EndpointUnitTest {
     @TempDir Path directory;
+    @Test void localKeyIsGeneratedOnceAndSurvivesDatabasePasswordChange() throws Exception {
+        var environment = new MockEnvironment().withProperty("user.home", directory.toString())
+                .withProperty("spring.datasource.password", "original-test-password");
+        var revision = new EndpointRevision();
+        revision.id = "local-test";
+        revision.secret = new CredentialCipher(environment).encrypt("test-credential", revision.id);
+        Path key = directory.resolve(".sharing-platform/endpoint.key");
+        assertThat(Files.size(key)).isEqualTo(32);
+        byte[] original = Files.readAllBytes(key);
+
+        environment.setProperty("spring.datasource.password", "changed-test-password");
+        assertThat(new CredentialCipher(environment).decrypt(revision)).isEqualTo("test-credential");
+        assertThat(Files.readAllBytes(key)).isEqualTo(original);
+
+        Files.write(key, new byte[0]);
+        assertThatThrownBy(() -> new CredentialCipher(environment))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("本机凭据密钥");
+        assertThat(Files.size(key)).isZero();
+    }
+
+    @Test void productionRequiresAnExplicitKeyEvenIfLocalProfileIsAlsoActive() {
+        var environment = new MockEnvironment().withProperty("user.home", directory.toString());
+        environment.setActiveProfiles("local", "prod");
+        assertThatThrownBy(() -> new CredentialCipher(environment))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ENDPOINT_CREDENTIAL_KEYS");
+        assertThat(directory.resolve(".sharing-platform")).doesNotExist();
+    }
+
     @Test void encryptionIsRandomizedBoundToRevisionAndFailsClosed() {
         CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         EndpointRevision r = new EndpointRevision(); r.id = "version-one"; r.secret = cipher.encrypt("canary", r.id);

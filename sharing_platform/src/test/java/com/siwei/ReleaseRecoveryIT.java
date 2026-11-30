@@ -70,7 +70,8 @@ class ReleaseRecoveryIT {
                     "sourceId", "recovery", "sourcePath", "sample.bin", "targetPath", "delivery"));
             String task, transfer, oldClaim;
             try (Running acceptedApp = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "accepted")) {
-                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:fixture:");
+                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:local:");
+                assertThat(Files.size(root.resolve(".sharing-platform/endpoint.key"))).isEqualTo(32);
                 HttpResponse<String> accepted = post(acceptedApp, "/api/transfers/tasks", request);
                 assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(202);
                 task = JSON.readTree(accepted.body()).path("taskRecordId").asText();
@@ -136,7 +137,9 @@ class ReleaseRecoveryIT {
         }
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         Path log = root.resolve(run + ".log");
-        ProcessBuilder builder = new ProcessBuilder(java, "-jar", jar.toString(), "--spring.profiles.active=test", "--server.port=0",
+        boolean useLocalKey = run.equals("accepted");
+        ProcessBuilder builder = new ProcessBuilder(java, "-jar", jar.toString(), "--spring.profiles.active=" + (useLocalKey ? "local" : "test"),
+                "--spring.config.location=classpath:/", "--user.home=" + root, "--server.port=0",
                 "--spring.datasource.hikari.schema=" + schema, "--spring.flyway.default-schema=" + schema);
         String config = JSON.writeValueAsString(Map.of("spring", Map.of("datasource", Map.of("hikari", Map.of("connection-init-sql",
                 "SET application_name TO '" + name + "'"))), "platform", Map.of(
@@ -148,11 +151,20 @@ class ReleaseRecoveryIT {
                 "pulls", Map.of("sources", Map.of("recovery", Map.of("endpoint-id", endpoint, "source-path", "sample.bin", "target-ref", "delivery",
                         "recipient-id", "test", "caller-ids", List.of("test"), "access-base", "https://business.example/data", "stable-observations", 1))))));
         builder.environment().put("SPRING_APPLICATION_JSON", config);
-        builder.environment().put("ENDPOINT_CREDENTIAL_ACTIVE_KEY", run.equals("accepted") ? "fixture" : "rotated");
-        builder.environment().put("ENDPOINT_CREDENTIAL_KEYS", run.equals("accepted") ? TestCredentialKeys.FIRST
-                : run.equals("publishing") ? TestCredentialKeys.FIRST + "," + TestCredentialKeys.NEXT : TestCredentialKeys.NEXT);
         builder.environment().remove("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD");
-        if (run.equals("accepted")) builder.environment().put("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD", PASSWORD);
+        if (useLocalKey) {
+            builder.environment().remove("ENDPOINT_CREDENTIAL_ACTIVE_KEY");
+            builder.environment().remove("ENDPOINT_CREDENTIAL_KEYS");
+            builder.environment().put("DB_URL", URL);
+            builder.environment().put("DB_USERNAME", USER);
+            builder.environment().put("DB_PASSWORD", PASSWORD);
+        } else {
+            builder.environment().put("ENDPOINT_CREDENTIAL_ACTIVE_KEY", "rotated");
+            String keys = TestCredentialKeys.NEXT;
+            if (run.equals("publishing")) keys += ",local=" + Base64.getEncoder()
+                    .encodeToString(Files.readAllBytes(root.resolve(".sharing-platform/endpoint.key")));
+            builder.environment().put("ENDPOINT_CREDENTIAL_KEYS", keys);
+        }
         Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         var running = new Running(child);
         try {
