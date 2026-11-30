@@ -1,0 +1,1 @@
+ALTER TABLE transfer_file ADD COLUMN upload_intent BOOLEAN NOT NULL DEFAULT FALSE;

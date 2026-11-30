@@ -99,11 +99,11 @@ public class PushProcessor implements TaskProcessor {
             byte[] ready = ready(task, frozen);
             String temporary = target + "/.sharing-ready-" + task.taskRecordId;
             try {
-                if (exists(remote, target, temporary)) verifyBytes(remote, temporary, ready);
-                else {
-                    remote.write(temporary, new ByteArrayInputStream(ready));
-                    verifyBytes(remote, temporary, ready);
-                }
+                if (exists(remote, target, temporary)) throw new IOException("PUBLICATION_COLLISION");
+                remote.write(temporary, new ByteArrayInputStream(ready));
+                verifyBytes(remote, temporary, ready);
+                checkTargetTree(remote, target, files, dirs, temporary.substring(target.length() + 1));
+                if (exists(remote, target, target + "/_READY")) throw new IOException("PUBLICATION_COLLISION");
                 remote.rename(temporary, target + "/_READY");
             } catch (IOException unknown) {
                 if (published(remote, task, endpoint.writeRoot, target, frozen, manifest)) {
@@ -143,6 +143,7 @@ public class PushProcessor implements TaskProcessor {
             String probe = (probeRoot.equals("/") ? "" : probeRoot) + "/.sharing-probe-" + UUID.randomUUID().toString().replace("-", "");
             remote.mkdir(probe);
             try {
+                if (!exists(remote, probeRoot, probe)) throw new IOException("TARGET_LISTING_INCOMPLETE");
                 byte[] check = "push-read-write-rename".getBytes(StandardCharsets.UTF_8);
                 remote.write(probe + "/payload", new ByteArrayInputStream(check));
                 verifyBytes(remote, probe + "/payload", check);
@@ -260,7 +261,16 @@ public class PushProcessor implements TaskProcessor {
         Path local = localProduct(source, productPath(task, file.product)).resolve(file.path);
         Snapshot before = digest(local);
         if (!before.same(file)) throw new SourceChanged("SOURCE_CHANGED");
-        if (exists(remote, target, temporary)) remote.deleteTemporary(temporary, false);
+        if (exists(remote, target, temporary)) {
+            RemoteFileClient.Entry entry = remote.lstat(temporary);
+            if ((!file.uploadIntent && file.uploadTrafficBytes == 0) || !entry.regular || entry.link
+                    || entry.size < 0 || entry.size > file.size) throw new IOException("UNOWNED_UPLOAD_TEMPORARY");
+            try (InputStream expected = new BufferedInputStream(Files.newInputStream(local, LinkOption.NOFOLLOW_LINKS))) {
+                verifyPrefix(remote, temporary, expected, entry.size, "UNOWNED_UPLOAD_TEMPORARY");
+            }
+            if (!digest(local).same(file)) throw new SourceChanged("SOURCE_CHANGED");
+            remote.deleteTemporary(temporary, false);
+        }
         store.phase(task, "TRANSFERRING");
         store.uploadStarted(task, file);
         Checkpoint progress = new Checkpoint(task, file, true);
@@ -279,25 +289,36 @@ public class PushProcessor implements TaskProcessor {
     private void verifyTarget(RemoteFileClient remote, String target, Task task, List<TransferFileRecord> files, List<String> dirs) throws IOException {
         for (TransferFileRecord f : files) verifyRemote(remote, target + "/" + f.product + "/" + f.path, task, f);
         for (String dir : dirs) if (!remote.lstat(target + "/" + dir).directory) throw new IOException("TARGET_DIRECTORY_MISSING");
+        checkTargetTree(remote, target, files, dirs, null);
+    }
+
+    private void checkTargetTree(RemoteFileClient remote, String target, List<TransferFileRecord> files, List<String> dirs,
+                                 String allowedTemporary) throws IOException {
         Set<String> expected = new HashSet<>();
         for (TransferFileRecord f : files) expected.add(f.product + "/" + f.path);
-        for (String product : expected.stream().map(p -> p.substring(0, p.indexOf('/'))).distinct().toArray(String[]::new))
-            checkTree(remote, target + "/" + product, product, expected, new HashSet<>(dirs));
-        for (RemoteFileClient.Entry entry : remote.list(target)) {
-            if (!entry.name.equals("_manifest.xml") && !entry.name.equals("_READY")
-                    && expected.stream().noneMatch(p -> p.startsWith(entry.name + "/"))) throw new IOException("EXTRA_TARGET_FILE");
+        Set<String> expectedDirs = new HashSet<>(dirs);
+        Set<String> products = new HashSet<>();
+        for (String path : expected) products.add(path.substring(0, path.indexOf('/')));
+        for (RemoteFileClient.Entry entry : remote.listForPublication(target)) {
+            if (entry.link || (!entry.directory && !entry.regular)) throw new IOException("TARGET_SPECIAL_FILE");
+            if (entry.regular && entry.name.equals(allowedTemporary)) { allowedTemporary = null; continue; }
+            if (entry.regular && (entry.name.equals("_manifest.xml") || entry.name.equals("_READY"))) continue;
+            if (!entry.directory || !products.remove(entry.name)) throw new IOException("EXTRA_TARGET_FILE");
+            checkTree(remote, target + "/" + entry.name, entry.name, expected, expectedDirs);
         }
+        if (allowedTemporary != null || !products.isEmpty() || !expected.isEmpty() || !expectedDirs.isEmpty())
+            throw new IOException("TARGET_LISTING_INCOMPLETE");
     }
 
     private void checkTree(RemoteFileClient remote, String directory, String relative, Set<String> expected, Set<String> dirs) throws IOException {
-        for (RemoteFileClient.Entry entry : remote.list(directory)) {
+        for (RemoteFileClient.Entry entry : remote.listForPublication(directory)) {
             String name = relative + "/" + entry.name;
             if (entry.link || (!entry.directory && !entry.regular)) throw new IOException("TARGET_SPECIAL_FILE");
             if (entry.directory) {
-                if (!dirs.contains(name)) throw new IOException("EXTRA_TARGET_DIRECTORY");
+                if (!dirs.remove(name)) throw new IOException("EXTRA_TARGET_DIRECTORY");
                 checkTree(remote, directory + "/" + entry.name, name, expected, dirs);
             }
-            else if (!expected.contains(name)) throw new IOException("EXTRA_TARGET_FILE");
+            else if (!expected.remove(name)) throw new IOException("EXTRA_TARGET_FILE");
         }
     }
 
@@ -324,22 +345,25 @@ public class PushProcessor implements TaskProcessor {
         String path = root + "/" + name;
         if (!exists(remote, root, path)) return;
         RemoteFileClient.Entry entry = remote.lstat(path);
-        if (!intent || !entry.regular || entry.link || entry.size > expected.length)
+        if (!intent || !entry.regular || entry.link || entry.size < 0 || entry.size > expected.length)
             throw new IOException("UNOWNED_PUBLICATION_TEMPORARY");
         // Only a prefix of the exact frozen control file at the intended task location is recoverable.
+        verifyPrefix(remote, path, new ByteArrayInputStream(expected), entry.size, "UNOWNED_PUBLICATION_TEMPORARY");
+        remote.deleteTemporary(path, false);
+    }
+
+    private static void verifyPrefix(RemoteFileClient remote, String path, InputStream expected, long size, String error) throws IOException {
         long[] count = {0};
         OutputStream prefix = new OutputStream() {
             @Override public void write(int value) throws IOException {
-                if (count[0] >= expected.length || expected[(int) count[0]++] != (byte) value)
-                    throw new IOException("UNOWNED_PUBLICATION_TEMPORARY");
+                if (count[0]++ >= size || expected.read() != (value & 255)) throw new IOException(error);
             }
             @Override public void write(byte[] bytes, int offset, int length) throws IOException {
                 for (int i = offset; i < offset + length; i++) write(bytes[i]);
             }
         };
         remote.read(path, prefix);
-        if (count[0] != entry.size) throw new IOException("UNOWNED_PUBLICATION_TEMPORARY");
-        remote.deleteTemporary(path, false);
+        if (count[0] != size) throw new IOException(error);
     }
 
     private final class Checkpoint implements java.util.function.LongConsumer {
@@ -358,7 +382,7 @@ public class PushProcessor implements TaskProcessor {
     }
 
     private static void writeVerified(RemoteFileClient remote, String root, String finalPath, byte[] bytes, String temporary) throws IOException {
-        if (exists(remote, root, temporary)) remote.deleteTemporary(temporary, false);
+        if (exists(remote, root, temporary)) throw new IOException("PUBLICATION_COLLISION");
         remote.write(temporary, new ByteArrayInputStream(bytes));
         verifyBytes(remote, temporary, bytes);
         remote.rename(temporary, finalPath);
@@ -389,7 +413,7 @@ public class PushProcessor implements TaskProcessor {
         int slash = path.lastIndexOf('/');
         String parent = slash == 0 ? "/" : path.substring(0, slash);
         if (!exists(remote, root, parent)) return false;
-        for (RemoteFileClient.Entry e : remote.list(parent)) if (e.name.equals(path.substring(slash + 1))) return true;
+        for (RemoteFileClient.Entry e : remote.listForPublication(parent)) if (e.name.equals(path.substring(slash + 1))) return true;
         return false;
     }
 

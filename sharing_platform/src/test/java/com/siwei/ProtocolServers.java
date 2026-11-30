@@ -20,7 +20,7 @@ import org.apache.sshd.sftp.server.*;
 
 /** Real servers, loopback only, disposable credentials and files. No Docker/customer endpoints. */
 public final class ProtocolServers implements AutoCloseable {
-    public enum Mode { NORMAL, READ_ONLY, WRITE_ONLY, BROKEN_DATA, CLEANUP_FAIL, RENAME_FAIL, STALL_READ, SLOW_COMMANDS, LINK_ATTRIBUTES, DENY_SOURCE }
+    public enum Mode { NORMAL, READ_ONLY, WRITE_ONLY, BROKEN_DATA, CLEANUP_FAIL, RENAME_FAIL, STALL_READ, SLOW_COMMANDS, LINK_ATTRIBUTES, DENY_SOURCE, DENY_TARGET_LIST_ALL }
     public static final String PASSWORD = "test-only-password";
     public final Path root;
     public final int port;
@@ -60,6 +60,11 @@ public final class ProtocolServers implements AutoCloseable {
             factory.setFtplets(new HashMap<>(Collections.singletonMap("faults", new DefaultFtplet() {
                 @Override public FtpletResult beforeCommand(FtpSession session, FtpRequest request) throws IOException, FtpException {
                     String command = request.getCommand();
+                    if (mode == Mode.DENY_TARGET_LIST_ALL && command.equals("LIST")
+                            && request.getArgument().startsWith("-a /deliver/weather/")) {
+                        session.write(new DefaultFtpReply(502, "test LIST -a unavailable"));
+                        return FtpletResult.SKIP;
+                    }
                     if (mode == Mode.SLOW_COMMANDS && Arrays.asList("MLST", "LIST", "MKD", "STOR", "RETR", "RNFR", "RNTO", "DELE", "RMD").contains(command)) {
                         try { Thread.sleep(750); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("test interrupted"); }
                     }
@@ -93,7 +98,7 @@ public final class ProtocolServers implements AutoCloseable {
                     @Override public Map<String, ?> readFileAttributes(SftpSubsystemProxy proxy, Path file,
                             String view, LinkOption... options) throws IOException {
                         Map<String, Object> attributes = new HashMap<>(SftpFileSystemAccessor.super.readFileAttributes(proxy, file, view, options));
-                        if (file.getFileName().toString().equals("link.bin")) {
+                        if (file.getFileName() != null && Set.of("link.bin", ".unexpected-link.bin").contains(file.getFileName().toString())) {
                             attributes.put("isSymbolicLink", true); attributes.put("isRegularFile", false); attributes.put("isDirectory", false);
                         }
                         return attributes;

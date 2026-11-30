@@ -24,7 +24,7 @@ class ProtocolTest {
     }
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)
     void realProtocolsTransferBinaryRenameAndCleanWithoutDeletingBusinessData(EndpointRevision.Protocol protocol) throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         try (ProtocolServers server = new ProtocolServers(root, protocol, ProtocolServers.Mode.NORMAL)) {
             EndpointRevision r = revision(server, protocol, cipher);
             byte[] bytes = new byte[65537]; new Random(42).nextBytes(bytes);
@@ -45,7 +45,7 @@ class ProtocolTest {
         }
     }
     @Test void sftpRejectsUnknownOrWrongHostKeyAndWrongCredentials() throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         try (ProtocolServers server = new ProtocolServers(root, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.NORMAL)) {
             EndpointRevision r = revision(server, EndpointRevision.Protocol.SFTP, cipher);
             RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
@@ -58,7 +58,7 @@ class ProtocolTest {
         }
     }
     @Test void explicitFtpsRejectsMissingOrWrongCertificatePin() throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         try (ProtocolServers server = new ProtocolServers(root, EndpointRevision.Protocol.FTPS, ProtocolServers.Mode.NORMAL)) {
             EndpointRevision revision = revision(server, EndpointRevision.Protocol.FTPS, cipher);
             RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
@@ -75,7 +75,7 @@ class ProtocolTest {
     }
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)
     void readOnlyConnectionsCanActuallyReadAndBrokenDataDoesNotPass(EndpointRevision.Protocol protocol) throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         try (ProtocolServers server = new ProtocolServers(root, protocol, ProtocolServers.Mode.READ_ONLY)) {
             try (RemoteFileClient client = new RemoteFileClientFactory(cipher).connect(revision(server, protocol, cipher))) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream(); client.read("/sample.bin", bytes);
@@ -85,7 +85,7 @@ class ProtocolTest {
         }
     }
     @Test void remoteLinkAttributesAreRejectedOverRealSftp() throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         try (ProtocolServers server = new ProtocolServers(root, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.LINK_ATTRIBUTES)) {
             try (RemoteFileClient client = new RemoteFileClientFactory(cipher).connect(revision(server, EndpointRevision.Protocol.SFTP, cipher))) {
                 assertThatThrownBy(() -> client.read("/link.bin", new ByteArrayOutputStream())).isInstanceOf(IOException.class).hasMessage("LINK_OR_SPECIAL_FILE");

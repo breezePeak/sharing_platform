@@ -1,7 +1,5 @@
 package com.siwei;
 
-import com.siwei.endpoint.CredentialCipher;
-import com.siwei.config.DatabaseProperties;
 import java.net.URI;
 import java.nio.file.*;
 import java.sql.*;
@@ -12,7 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.*;
 
 class ReleaseBackupIT {
     @TempDir Path root;
@@ -27,8 +25,9 @@ class ReleaseBackupIT {
         assertThat(source).endsWith("_test");
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String schema = "receipt_backup_" + suffix, restored = "restore_" + suffix + "_test";
+        String reader = "restore_reader_" + suffix;
         String endpoint = UUID.randomUUID().toString(), revision = UUID.randomUUID().toString(), task = UUID.randomUUID().toString();
-        var cipher = new CredentialCipher(new DatabaseProperties(url, user, password));
+        var cipher = TestCredentialKeys.cipher();
         String encrypted = cipher.encrypt("test-only-secret", revision);
         String restoredUrl = url.substring(0, url.lastIndexOf('/') + 1) + restored;
         Path files = Files.createDirectory(root.resolve("delivery"));
@@ -78,6 +77,27 @@ class ReleaseBackupIT {
                         assertThat(Files.readAllBytes(files.resolve(name))).isEqualTo(Files.readAllBytes(fileBackup.resolve(name)));
                     assertThat(Files.readString(fileBackup.resolve(".sharing-complete"))).isEqualTo(task);
                     assertThat(Flyway.configure().dataSource(restoredUrl, user, password).defaultSchema(schema).load().migrate().migrationsExecuted).isZero();
+                    String firstPassword = UUID.randomUUID().toString(), nextPassword = UUID.randomUUID().toString();
+                    try (Statement sql = clone.createStatement()) {
+                        sql.execute("CREATE ROLE " + reader + " LOGIN PASSWORD '" + firstPassword + "'");
+                        sql.execute("GRANT USAGE ON SCHEMA " + schema + " TO " + reader);
+                        sql.execute("GRANT SELECT ON " + schema + ".endpoint_revision TO " + reader);
+                        try (Connection before = DriverManager.getConnection(restoredUrl, reader, firstPassword)) {
+                            assertThat(before.isValid(3)).isTrue();
+                        }
+                        sql.execute("ALTER ROLE " + reader + " PASSWORD '" + nextPassword + "'");
+                        assertThatThrownBy(() -> DriverManager.getConnection(restoredUrl, reader, firstPassword))
+                                .isInstanceOfSatisfying(SQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("28P01"));
+                        try (Connection after = DriverManager.getConnection(restoredUrl, reader, nextPassword);
+                             Statement read = after.createStatement();
+                             ResultSet row = read.executeQuery("SELECT id, password_secret FROM " + schema + ".endpoint_revision")) {
+                            assertThat(row.next()).isTrue();
+                            var historical = new com.siwei.endpoint.EndpointRevision();
+                            historical.id = row.getString(1);
+                            org.springframework.test.util.ReflectionTestUtils.setField(historical, "secret", row.getString(2));
+                            assertThat(TestCredentialKeys.cipher().decrypt(historical)).isEqualTo("test-only-secret");
+                        }
+                    }
                     System.out.printf("RELEASE_BACKUP Pg=%s JDBC=%s Flyway=%s restored=%s%n", clone.getMetaData().getDatabaseProductVersion(),
                             clone.getMetaData().getDriverVersion(), Flyway.class.getPackage().getImplementationVersion(), "verified");
                 }
@@ -86,6 +106,7 @@ class ReleaseBackupIT {
                     throw new IllegalStateException("Unsafe backup fixture names");
                 try (Statement sql = database.createStatement()) {
                     sql.execute("DROP DATABASE " + restored);
+                    sql.execute("DROP ROLE IF EXISTS " + reader);
                     sql.execute("DROP SCHEMA " + schema + " CASCADE");
                 }
             }

@@ -1,7 +1,6 @@
 package com.siwei;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.siwei.config.DatabaseProperties;
 import com.siwei.endpoint.*;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -62,7 +61,7 @@ class ReleaseRecoveryIT {
                     + " VALUES (?,?,1,'Recovery test',?,'127.0.0.1',?,'tester','PASSWORD',?,?,'/','delivery',5,1,true,true,now())")) {
                 insert.setString(1, revision); insert.setString(2, endpoint); insert.setString(3, protocol.name());
                 insert.setInt(4, server.port);
-                insert.setString(5, new CredentialCipher(new DatabaseProperties(URL, USER, PASSWORD)).encrypt(ProtocolServers.PASSWORD, revision));
+                insert.setString(5, TestCredentialKeys.legacySecret(ProtocolServers.PASSWORD, revision, PASSWORD));
                 insert.setString(6, server.fingerprint);
                 insert.executeUpdate();
             }
@@ -71,6 +70,7 @@ class ReleaseRecoveryIT {
                     "sourceId", "recovery", "sourcePath", "sample.bin", "targetPath", "delivery"));
             String task, transfer, oldClaim;
             try (Running acceptedApp = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "accepted")) {
+                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:fixture:");
                 HttpResponse<String> accepted = post(acceptedApp, "/api/transfers/tasks", request);
                 assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(202);
                 task = JSON.readTree(accepted.body()).path("taskRecordId").asText();
@@ -84,6 +84,7 @@ class ReleaseRecoveryIT {
             }
             disconnectChild(database, appName);
             try (Running first = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "publishing")) {
+                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:rotated:");
                 StreamingFtpServer.await(() -> {
                     String id = scalar(database, "SELECT id FROM pull_transfer WHERE owner_task_id=?", task);
                     return id != null && Files.isRegularFile(local.resolve("pending").resolve(id).resolve(".sharing-complete"));
@@ -109,6 +110,7 @@ class ReleaseRecoveryIT {
                 assertThat(notices.get(1)).startsWith("/doComplete ").contains("<taskId>restart-task</taskId>", "/pending/" + transfer + "/");
                 assertThat(JSON.readTree(post(restarted, "/api/transfers/tasks", request).body()).path("taskRecordId").asText()).isEqualTo(task);
                 assertThat(scalar(database, "SELECT status FROM transfer_task WHERE id=?", task)).isEqualTo("SUCCEEDED");
+                assertThat(scalar(database, "SELECT endpoint_revision_id FROM transfer_task WHERE id=?", task)).isEqualTo(revision);
                 System.out.printf("RELEASE_RECOVERY protocol=%s forced_stops=2 deliveries=1 notifications=2%n", protocol);
             }
         } finally {
@@ -146,6 +148,11 @@ class ReleaseRecoveryIT {
                 "pulls", Map.of("sources", Map.of("recovery", Map.of("endpoint-id", endpoint, "source-path", "sample.bin", "target-ref", "delivery",
                         "recipient-id", "test", "caller-ids", List.of("test"), "access-base", "https://business.example/data", "stable-observations", 1))))));
         builder.environment().put("SPRING_APPLICATION_JSON", config);
+        builder.environment().put("ENDPOINT_CREDENTIAL_ACTIVE_KEY", run.equals("accepted") ? "fixture" : "rotated");
+        builder.environment().put("ENDPOINT_CREDENTIAL_KEYS", run.equals("accepted") ? TestCredentialKeys.FIRST
+                : run.equals("publishing") ? TestCredentialKeys.FIRST + "," + TestCredentialKeys.NEXT : TestCredentialKeys.NEXT);
+        builder.environment().remove("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD");
+        if (run.equals("accepted")) builder.environment().put("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD", PASSWORD);
         Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         var running = new Running(child);
         try {

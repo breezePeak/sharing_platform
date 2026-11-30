@@ -62,7 +62,7 @@ public class TransferController {
         try {
             byte[] bytes = request.getInputStream().readNBytes(32769);
             if (bytes.length > 32768) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "REQUEST_TOO_LARGE");
-            return new String(bytes, StandardCharsets.UTF_8);
+            return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
         } catch (IOException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_TASK", e); }
     }
 }

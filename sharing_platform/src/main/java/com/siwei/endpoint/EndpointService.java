@@ -29,6 +29,15 @@ public class EndpointService {
     @Transactional(readOnly = true)
     public List<Endpoint> list() { return endpoints.findAll(org.springframework.data.domain.Sort.by("id")); }
 
+    @Transactional
+    public void rewrapCredentials() {
+        for (EndpointRevision revision : revisions.findBySecretIsNotNull()) {
+            String replacement = cipher.rewrap(revision);
+            if (!revision.secret.equals(replacement) && revisions.replaceSecret(revision.id, revision.secret, replacement) != 1)
+                throw new IllegalStateException("连接修订 " + revision.id + " 凭据迁移发生并发修改");
+        }
+    }
+
     @Transactional(readOnly = true)
     public EndpointRevision current(String id) {
         Endpoint endpoint = endpoints.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));

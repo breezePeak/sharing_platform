@@ -1,6 +1,7 @@
 package com.siwei.config;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.siwei.endpoint.EndpointService;
 import com.siwei.endpoint.ProbeStore;
 import com.siwei.transfer.PullStore;
 import java.sql.Connection;
@@ -19,6 +20,7 @@ public class StartupRecovery {
     private final DataSource dataSource;
     private final PullStore db;
     private final ProbeStore probes;
+    private final EndpointService endpoints;
     private final TransactionTemplate transaction;
     private final boolean lockRequired;
     private final boolean dispatch;
@@ -26,9 +28,10 @@ public class StartupRecovery {
     private Connection lock;
     private boolean acquired;
 
-    public StartupRecovery(DataSource dataSource, PullStore db, ProbeStore probes,
+    public StartupRecovery(DataSource dataSource, PullStore db, ProbeStore probes, EndpointService endpoints,
                            PlatformTransactionManager manager, Environment environment) {
         this.dataSource = dataSource; this.db = db; this.probes = probes; this.transaction = new TransactionTemplate(manager);
+        this.endpoints = endpoints;
         lockRequired = !environment.acceptsProfiles(Profiles.of("test"))
                 || environment.getProperty("platform.recovery.test-instance-lock", Boolean.class, false);
         dispatch = environment.getProperty("platform.recovery.dispatch-enabled", Boolean.class, true);
@@ -46,11 +49,12 @@ public class StartupRecovery {
                     if (!acquired) throw new IllegalStateException("Another sharing platform instance owns this database schema");
                 }
             }
-            if (dispatch || passwordUpgrades.iterator().hasNext()) transaction.executeWithoutResult(status -> {
+            transaction.executeWithoutResult(status -> {
                 for (var row : passwordUpgrades) {
                     db.update("UPDATE endpoint_revision SET password_secret=? WHERE id=? AND secret=? AND auth='PASSWORD' AND password_secret IS NULL",
                             row.required("converted").textValue(), row.required("id").textValue(), row.required("original").textValue());
                 }
+                endpoints.rewrapCredentials();
                 if (!dispatch) return;
                 db.update("UPDATE transfer_task SET claimed_at=now()-interval '6 minutes' WHERE status='RUNNING' AND claim_id IS NOT NULL");
                 db.update("UPDATE pull_transfer SET claimed_at=now()-interval '6 minutes' WHERE claim_id IS NOT NULL");

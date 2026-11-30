@@ -98,6 +98,7 @@ class PullIT {
         return receiver.getAddress().getPort();
     }
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
+        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);

@@ -4,7 +4,7 @@
 
 ## 环境与数据库准备
 
-需要完整 JDK 11，设置 `JAVA_HOME` 并确认 `java -version`、`javac -version` 均为 11。Maven Wrapper 固定 Maven 3.9.11，首次运行需要访问 Maven Central；不需要 Node/npm。Boot 2.7.18 是适配 JDK 11 的实施选择，已结束开源维护；任务书原 Java 21 / Boot 4 默认值被用户新要求替代。
+需要完整 JDK 11，设置 `JAVA_HOME` 并确认 `java -version`、`javac -version` 均为 11。Maven Wrapper 固定 Maven 3.9.11，首次运行需要访问 Maven Central。运行 JavaScript 验收另需 Node.js。Boot 2.7.18 为 JDK 11 兼容版本，维护风险见部署文档。
 
 应用直接连接 PostgreSQL，不使用 Docker。按当前本机部署条件固定 PostgreSQL **13.23**，CI 也直接启动同版本原生服务。**13 已结束官方支持；此版本用于本次本地兼容验收，正式投产前须升级到受支持版本并同步 CI 与兼容性验收。** 数据库类型来自用户 F17，版本是本轮实施决定，详见 [实施决策](doc/implementation-decisions.md)。
 
@@ -28,6 +28,8 @@ cd sharing_platform
 $env:DB_URL = 'jdbc:postgresql://127.0.0.1:5432/sharing_platform'
 $env:DB_USERNAME = 'postgres'
 $env:DB_PASSWORD = Read-Host '数据库密码' -MaskInput
+$env:ENDPOINT_CREDENTIAL_ACTIVE_KEY = 'k1'
+$env:ENDPOINT_CREDENTIAL_KEYS = 'k1=' + (Read-Host '32 字节随机密钥的 Base64' -MaskInput)
 $env:TEST_DB_URL = 'jdbc:postgresql://127.0.0.1:5432/sharing_platform_test'
 $env:TEST_DB_USERNAME = 'postgres'
 $env:TEST_DB_PASSWORD = Read-Host '独立测试库密码' -MaskInput
@@ -35,7 +37,7 @@ $env:TEST_DB_PASSWORD = Read-Host '独立测试库密码' -MaskInput
 java -jar target/sharing_platform-1.0-SNAPSHOT.jar --spring.profiles.active=local
 ```
 
-本机专用 `sharing-platform-local.jar` 可直接用 `java -jar` 启动。它内置用当前 Windows 用户保护的数据库及推送配置，因此须在打包机器上用同一用户运行。PostgreSQL 和 FileZilla 继续作为本机服务运行。从源码开发或部署普通构建产物时，按上面的外置配置方式启动。本机的 `.env.local.ps1` 与 `config/application.yml` 被 Git 忽略。
+本机专用 `sharing-platform-local.jar` 内置用当前 Windows 用户保护的数据库及推送配置，因此须在打包机器上用同一用户运行。升级后的 JAR 也需要提供活动凭据密钥。PostgreSQL 和 FileZilla 继续作为本机服务运行。从源码开发或部署普通构建产物时，按上面的外置配置方式启动。本机的 `.env.local.ps1` 与 `config/application.yml` 被 Git 忽略。
 
 Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只执行单元/页面测试，完整验收必须使用 `verify`，其后运行真实数据库集成测试。数据库不可达、迁移冲突或缺少配置时启动失败，不回退到其他数据库。
 
@@ -51,7 +53,7 @@ Unix 使用 `./mvnw -B clean verify`；环境变量含义相同。`package` 只�
 
 ## PR2 连接配置与探测
 
-FTP、FTPS 和 SFTP 都使用账号密码登录。连接密码加密存储，并与数据库密码绑定。更换数据库密码后，需要重新保存连接密码。普通版本升级后，未转换的旧连接需重新填写登录密码。
+FTP、FTPS 和 SFTP 都使用账号密码登录。连接密码由独立密钥以 AES-GCM 加密。启动前从部署密钥库提供密钥。历史密文迁移、密钥轮换与恢复步骤见 [单机部署和恢复](doc/deploy/single-node.md)。
 
 连接可以新增、编辑、启停。已保存的登录密码留空保留，页面不回显。独立清除操作要求输入 `CLEAR`，创建无当前凭据的新版本。每次变更保留配置和凭据快照，历史任务继续引用已锁定的 `endpoint_revision.id`。过期检测结果明确标记。配置操作另记连接、版本、动作和时间，没有硬删除入口。
 
@@ -166,7 +168,7 @@ platform:
 
 ## 测试、迁移与回退
 
-纯单元、页面及真实 FTP、FTPS 和 SFTP 适配器测试可执行 `./mvnw test`。`./mvnw -B clean verify` 必须设置 `TEST_DB_URL`、`TEST_DB_USERNAME`、`TEST_DB_PASSWORD`。默认 URL 数据库名须以 `_test` 结尾，禁止内嵌凭据、查询参数和片段，拒绝与 `DB_URL` 相同的连接。经明确授权后设置 `TEST_DB_ALLOW_LOCAL=true` 才允许回环地址上的同一非系统数据库。真实协议服务仅监听回环地址并使用临时目录。完整验收另设 `TEST_BROWSER_EXE` 指向 Chrome/Chromium，`TEST_PG_BIN` 指向 PostgreSQL 客户端工具目录。备份演练使用 `_test` 库和可建临时数据库的测试账号。测试覆盖 V1→V15、含固定推送记录的 V4→V15、测试专用 V16、实际进程和发布恢复、领取和重试。
+纯单元、页面及真实 FTP、FTPS 和 SFTP 适配器测试可执行 `./mvnw test`。`./mvnw -B clean verify` 必须设置 `TEST_DB_URL`、`TEST_DB_USERNAME`、`TEST_DB_PASSWORD`。默认 URL 数据库名须以 `_test` 结尾，禁止内嵌凭据、查询参数和片段，拒绝与 `DB_URL` 相同的连接。经明确授权后设置 `TEST_DB_ALLOW_LOCAL=true` 才允许回环地址上的同一非系统数据库。真实协议服务仅监听回环地址并使用临时目录。完整验收另设 `TEST_BROWSER_EXE` 指向 Chrome/Chromium，`TEST_PG_BIN` 指向 PostgreSQL 工具目录。备份演练使用 `_test` 库和可创建临时数据库及测试登录角色的账号。另执行 `node src/test/js/console.test.cjs` 和 `node src/test/js/task-refresh.test.cjs`。测试覆盖 V1→V16、含固定推送记录的 V4→V16、测试专用 V9000、实际进程和发布恢复、领取和重试。
 
 首次启动由 Flyway 在应用 schema 建立迁移历史与 `platform_metadata`，通过 `PlatformMetadata` 实体和 `JpaRepository` 读写。Hibernate 使用 `ddl-auto=validate` 校验映射，关闭 Open Session in View；不自动创建或修改表。V1 只保存平台元数据，不预建业务表。后续升级新增 Flyway 迁移，不改写已执行 SQL。JPA 改造兼容已有 V1 表，不需要删表或重新建库。测试专用迁移不进入应用 JAR。失败迁移直接阻止启动，不执行 Flyway clean。
 

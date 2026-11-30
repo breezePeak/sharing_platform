@@ -48,6 +48,9 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
         ftp.setDefaultTimeout(config.timeoutSeconds * 1000);
         ftp.setDataTimeout(Duration.ofSeconds(config.timeoutSeconds));
         ftp.setControlEncoding("UTF-8");
+        FTPClientConfig listing = new FTPClientConfig("");
+        listing.setUnparseableEntries(true);
+        ftp.configure(listing);
     }
 
     void connect(EndpointRevision config, String password) throws IOException {
@@ -99,7 +102,7 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
     private FTPFile raw(String path) throws IOException {
         FTPFile value = ftp.mlistFile(path);
         if (value == null) {
-            FTPFile[] files = ftp.listFiles(path);
+            FTPFile[] files = listIncludingHidden(path);
             require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "STAT");
             if (files.length != 1 || !files[0].getName().equals(path.substring(path.lastIndexOf('/') + 1)))
                 throw new IOException("FTP_PATH_TYPE_UNVERIFIED");
@@ -126,8 +129,33 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
         FTPFile[] values = ftp.listFiles(path);
         require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "LIST");
         List<Entry> entries = new ArrayList<>();
-        for (FTPFile f : values) entries.add(entry(f));
+        for (FTPFile f : values) if (f.isValid()) entries.add(entry(f));
         return entries;
+    }
+    @Override public List<Entry> listForPublication(String path) throws IOException {
+        authorize(path, false, true);
+        List<Entry> entries = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        for (FTPFile file : listIncludingHidden(path)) {
+            if (!file.isValid()) throw new IOException("FTP_DIRECTORY_ENTRY_UNPARSEABLE");
+            String name = file.getName();
+            if (".".equals(name) || "..".equals(name)) continue;
+            String child = (path.equals("/") ? "" : path) + "/" + name;
+            if (name == null || name.contains("/") || !child.equals(ControlledPaths.remoteRoot(child)) || !names.add(name))
+                throw new IOException("FTP_DIRECTORY_ENTRY_INVALID");
+            entries.add(entry(file));
+        }
+        return entries;
+    }
+
+    private FTPFile[] listIncludingHidden(String path) throws IOException {
+        // Plain LIST and some MLSD implementations silently filter hidden entries.
+        ftp.setListHiddenFiles(true);
+        try {
+            FTPFile[] files = ftp.listFiles(path);
+            require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "LIST_ALL");
+            return files;
+        } finally { ftp.setListHiddenFiles(false); }
     }
     @Override public void read(String path, OutputStream target) throws IOException {
         authorize(path, false, true);

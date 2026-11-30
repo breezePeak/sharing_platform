@@ -1,7 +1,7 @@
 package com.siwei.endpoint;
 
 import java.nio.file.*;
-import com.siwei.config.DatabaseProperties;
+import com.siwei.TestCredentialKeys;
 import com.siwei.protocol.ControlledPaths;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -10,15 +10,23 @@ import static org.assertj.core.api.Assertions.*;
 class EndpointUnitTest {
     @TempDir Path directory;
     @Test void encryptionIsRandomizedBoundToRevisionAndFailsClosed() {
-        CredentialCipher cipher = new CredentialCipher(new DatabaseProperties(null, null, "database-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         EndpointRevision r = new EndpointRevision(); r.id = "version-one"; r.secret = cipher.encrypt("canary", r.id);
         assertThat(r.secret).doesNotContain("canary").isNotEqualTo(cipher.encrypt("canary", r.id));
         assertThat(cipher.decrypt(r)).isEqualTo("canary");
         r.id = "version-two";
         assertThatThrownBy(() -> cipher.decrypt(r)).isInstanceOf(IllegalStateException.class);
         r.id = "version-one";
-        assertThatThrownBy(() -> new CredentialCipher(new DatabaseProperties(null, null, "wrong-password")).decrypt(r))
-                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> new CredentialCipher("fixture", "fixture=" + TestCredentialKeys.newKey(), "").decrypt(r))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("认证失败");
+        assertThatThrownBy(() -> new CredentialCipher("rotated", TestCredentialKeys.NEXT, "").decrypt(r))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("缺少密钥版本 fixture");
+        assertThatThrownBy(() -> new CredentialCipher("", "", ""))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ENDPOINT_CREDENTIAL_KEYS");
+        assertThatThrownBy(() -> new CredentialCipher("fixture", "fixture=malformed", ""))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("格式无效");
+        r.secret = r.secret.substring(0, r.secret.lastIndexOf(':') + 1) + "invalid!";
+        assertThatThrownBy(() -> cipher.decrypt(r)).isInstanceOf(IllegalStateException.class).hasMessageContaining("密文格式损坏");
     }
     @Test void pathsRejectTraversalAndControlCharacters() {
         for (String value : new String[] {"../escape", "x/../escape", "/absolute", "a//b", "a\\b", "a\r\nDELE /", "-option", "."})
@@ -38,7 +46,7 @@ class EndpointUnitTest {
         finally { Files.delete(link); }
     }
     @Test void historicalPrivateKeyConnectionsRequireAPassword() {
-        var cipher = new CredentialCipher(new DatabaseProperties(null, null, "database-password"));
+        var cipher = com.siwei.TestCredentialKeys.cipher();
         EndpointRevision r = new EndpointRevision(); r.auth = EndpointRevision.Auth.KEY;
         var clients = new com.siwei.protocol.RemoteFileClientFactory(cipher);
         try {

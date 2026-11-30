@@ -14,7 +14,7 @@ import static org.assertj.core.api.Assertions.*;
 
 class FtpCancellationTest {
     private RemoteFileClient client(StreamingFtpServer server, boolean passive) throws IOException {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         EndpointRevision r = new EndpointRevision(); r.id = UUID.randomUUID().toString(); r.protocol = EndpointRevision.Protocol.FTP;
         r.host = "127.0.0.1"; r.port = server.port(); r.username = "tester"; r.auth = EndpointRevision.Auth.PASSWORD;
         r.secret = cipher.encrypt("test-only", r.id); r.readRoot = "/"; r.writeRoot = "/";

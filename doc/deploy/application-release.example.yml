@@ -1,4 +1,6 @@
 # Copy to a protected external location and replace the example endpoint ID and paths.
+# Supply ENDPOINT_CREDENTIAL_ACTIVE_KEY and ENDPOINT_CREDENTIAL_KEYS from the deployment secret store.
+# For legacy migration only, supply ENDPOINT_CREDENTIAL_LEGACY_PASSWORD separately.
 spring:
   datasource:
     url: ${DB_URL}

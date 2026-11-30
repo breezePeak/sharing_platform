@@ -66,8 +66,7 @@ class ReleaseCapacityIT {
     }
 
     private static Endpoint endpoint(ProtocolServers server, EndpointRevision.Protocol protocol) {
-        var settings = new EndpointSettings();
-        var cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        var cipher = com.siwei.TestCredentialKeys.cipher();
         EndpointRevision revision = new EndpointRevision();
         revision.id = UUID.randomUUID().toString();
         revision.protocol = protocol; revision.host = "127.0.0.1"; revision.port = server.port;
