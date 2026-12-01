@@ -21,7 +21,7 @@ class BusinessDeadlineTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void stalledUploadClosesSocketsAndReleasesTheExecutionThread(boolean shutdown) throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.STALLED_STOR)) {
@@ -46,7 +46,7 @@ class BusinessDeadlineTest {
     }
 
     @Test void continuouslyProgressingUploadIsNotSubjectToATotalDeadline() throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.STOR);
              RemoteFileClient client = factory.connect(revision(cipher, server.port()))) {
@@ -66,7 +66,7 @@ class BusinessDeadlineTest {
     }
 
     @Test void continuousReadbackOutlivesTheInactivityLimit() throws Exception {
-        CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
         RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.RETR);

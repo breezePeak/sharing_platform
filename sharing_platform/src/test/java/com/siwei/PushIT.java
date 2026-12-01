@@ -77,6 +77,7 @@ class PushIT {
     }
 
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
+        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
@@ -646,7 +647,9 @@ class PushIT {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"FTP,ready,false", "FTP,ready,true", "FTP,manifest,false", "FTP,manifest,true", "SFTP,ready,false", "SFTP,ready,true", "SFTP,manifest,false", "SFTP,manifest,true"})
+    @org.junit.jupiter.params.provider.CsvSource({"FTP,ready,false", "FTP,ready,true", "FTP,manifest,false", "FTP,manifest,true",
+            "FTPS,ready,false", "FTPS,ready,true", "FTPS,manifest,false", "FTPS,manifest,true",
+            "SFTP,ready,false", "SFTP,ready,true", "SFTP,manifest,false", "SFTP,manifest,true"})
     void interruptedControlFilesRecoverWithoutReupload(EndpointRevision.Protocol protocol, String control, boolean partial) throws Exception {
         String sourceName = "control-" + UUID.randomUUID();
         Files.createDirectories(SOURCE.resolve(sourceName));
@@ -685,22 +688,59 @@ class PushIT {
         }
     }
 
-    @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings = {"other-task", "own-wrong-content", "own-no-intent"})
-    void unownedTemporaryFilesStillBlockPublication(String mode) throws Exception {
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> foreignTargetEntries() {
+        var cases = Arrays.stream(EndpointRevision.Protocol.values()).flatMap(protocol -> java.util.stream.Stream.of(
+                "other-task", "own-wrong-content", "own-no-intent", "hidden-directory",
+                "upload-no-intent", "upload-wrong-content", "same-size-target")
+                .map(mode -> org.junit.jupiter.params.provider.Arguments.of(protocol, mode)));
+        return java.util.stream.Stream.concat(cases, java.util.stream.Stream.of(
+                org.junit.jupiter.params.provider.Arguments.of(EndpointRevision.Protocol.SFTP, "special-type"),
+                org.junit.jupiter.params.provider.Arguments.of(EndpointRevision.Protocol.FTP, "list-all-unavailable"),
+                org.junit.jupiter.params.provider.Arguments.of(EndpointRevision.Protocol.FTPS, "list-all-unavailable")));
+    }
+
+    @ParameterizedTest @org.junit.jupiter.params.provider.MethodSource("foreignTargetEntries")
+    void unownedTemporaryFilesStillBlockPublication(EndpointRevision.Protocol protocol, String mode) throws Exception {
         String name = "foreign-" + UUID.randomUUID();
         Files.createDirectories(SOURCE.resolve(name)); Files.writeString(SOURCE.resolve(name + "/a.bin"), "payload");
-        try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+        var serverMode = mode.equals("special-type") ? ProtocolServers.Mode.LINK_ATTRIBUTES
+                : mode.equals("list-all-unavailable") ? ProtocolServers.Mode.DENY_TARGET_LIST_ALL : ProtocolServers.Mode.NORMAL;
+        try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, serverMode)) {
+            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", name));
-            assertThat(push.process(task).status).isEqualTo("WAITING_FEEDBACK"); task.phase = "PRECHECK_ACKED";
+            var precheck = push.process(task);
+            assertThat(precheck.status).as(precheck.errorDetail).isEqualTo("WAITING_FEEDBACK"); task.phase = "PRECHECK_ACKED";
             Path delivered = remoteRoot.resolve("deliver/weather/" + task.taskRecordId); Files.createDirectories(delivered);
             String owner = mode.equals("other-task") ? UUID.randomUUID().toString() : task.taskRecordId;
-            Path temporary = delivered.resolve(".sharing-manifest-" + owner); Files.writeString(temporary, "foreign");
+            String frozen = taskRecords.findById(task.taskRecordId).orElseThrow().pushManifest;
+            String contents = mode.equals("own-no-intent") ? frozen : "foreign";
+            Path temporary = delivered.resolve(".sharing-manifest-" + owner);
+            if (mode.equals("hidden-directory")) {
+                temporary = Files.createDirectories(delivered.resolve("p1/.unexpected")).resolve("keep.bin");
+                if (System.getProperty("os.name").startsWith("Windows")) Files.setAttribute(temporary.getParent(), "dos:hidden", true);
+            } else if (mode.equals("same-size-target")) {
+                temporary = Files.createDirectories(delivered.resolve("p1")).resolve("a.bin");
+            } else if (mode.equals("special-type")) {
+                temporary = Files.createDirectories(delivered.resolve("p1")).resolve(".unexpected-link.bin");
+            } else if (mode.startsWith("upload-")) {
+                var digest = java.security.MessageDigest.getInstance("SHA-256").digest("p1/a.bin".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                temporary = delivered.resolve(".sharing-file-" + String.format("%064x", new java.math.BigInteger(1, digest)));
+                if (mode.equals("upload-no-intent")) contents = "payload";
+                else store.uploadStarted(task, store.files(task.taskRecordId).get(0));
+            }
+            Files.writeString(temporary, contents);
+            if (temporary.getFileName().toString().startsWith(".") && System.getProperty("os.name").startsWith("Windows"))
+                Files.setAttribute(temporary, "dos:hidden", true);
             if (mode.equals("own-wrong-content")) store.manifestIntent(task);
-            assertThatThrownBy(() -> push.process(task)).isInstanceOf(java.io.IOException.class);
-            assertThat(Files.readString(temporary)).isEqualTo("foreign");
+            String expected = Map.of("other-task", "EXTRA_TARGET_FILE", "own-wrong-content", "UNOWNED_PUBLICATION_TEMPORARY",
+                    "own-no-intent", "UNOWNED_PUBLICATION_TEMPORARY", "hidden-directory", "EXTRA_TARGET_DIRECTORY",
+                    "special-type", "TARGET_SPECIAL_FILE", "list-all-unavailable", "LIST_ALL_FTP_502",
+                    "upload-no-intent", "UNOWNED_UPLOAD_TEMPORARY", "upload-wrong-content", "UNOWNED_UPLOAD_TEMPORARY",
+                    "same-size-target", "TARGET_HASH_MISMATCH").get(mode);
+            assertThatThrownBy(() -> push.process(task)).isInstanceOf(java.io.IOException.class).hasMessage(expected);
+            assertThat(Files.readString(temporary)).isEqualTo(contents);
             assertThat(Files.exists(delivered.resolve("_READY"))).isFalse();
         }
     }

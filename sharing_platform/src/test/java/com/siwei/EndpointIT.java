@@ -34,6 +34,7 @@ class EndpointIT {
     private static final String PASSWORD = TestDatabase.require(System.getenv(), "TEST_DB_PASSWORD");
     private static final String SCHEMA = "endpoint_it_" + UUID.randomUUID().toString().replace("-", "");
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
+        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
@@ -60,6 +61,8 @@ class EndpointIT {
             assertThat(p.verified).as(p.details).isTrue(); assertThat(p.canRename).as(p.details).isTrue();
             assertThat(p.isStrictPush()).as(p.details).isTrue(); assertThat(p.capacity).matches("UNKNOWN|BYTES:[0-9]+");
             assertThat(p.residuals).isEmpty();
+            String html = mvc.perform(get("/config/endpoints")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertProbeMetric(card(html, id), "source-read", "读源检测", "通过", "cap-pass");
             try (var files = Files.list(root.resolve("probe"))) { assertThat(files.count()).isZero(); }
             assertThat(Files.readString(root.resolve("sample.bin"))).contains("non-empty");
         }
@@ -166,11 +169,10 @@ class EndpointIT {
             assertThat(p.canWrite).as(p.details).isTrue(); assertThat(p.verified).as(p.details).isTrue();
             assertThat(p.canRename).isTrue(); assertThat(p.residuals).isEmpty(); assertThat(p.isStrictPush()).isTrue();
             String html = mvc.perform(get("/config/endpoints")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-            String row = html.substring(html.indexOf("连接编号：<code>" + id));
-            row = row.substring(0, row.indexOf("</article>"));
-            assertProbeMetric(row, "读源检测", "未通过");
-            assertProbeMetric(row, "写入目标完整性", "通过");
-            assertThat(row).contains("READ:", "满足本次探测的严格推送条件");
+            var row = card(html, id);
+            assertProbeMetric(row, "source-read", "读源检测", "未通过", "cap-fail");
+            assertProbeMetric(row, "target-integrity", "写入目标完整性", "通过", "cap-pass");
+            assertThat(row.text()).contains("READ:", "满足本次探测的严格推送条件");
         }
     }
 
@@ -196,13 +198,23 @@ class EndpointIT {
                 .andExpect(content().string(containsString("检测完成")))
                 .andExpect(content().string(not(containsString("data-probe-running"))))
                 .andReturn().getResponse().getContentAsString();
-        assertProbeMetric(html, "读源检测", "未检测");
-        assertProbeMetric(html, "写入目标完整性", "通过");
+        var fragment = org.jsoup.Jsoup.parseBodyFragment(html);
+        assertProbeMetric(fragment, "source-read", "读源检测", "未检测", "cap-skip");
+        assertProbeMetric(fragment, "target-integrity", "写入目标完整性", "通过", "cap-pass");
     }
 
-    private static void assertProbeMetric(String html, String label, String status) {
-        assertThat(html).containsPattern("<span class=\"cap-label\">" + label
-                + "</span>\\s*<span class=\"cap-val\">" + status + "</span>");
+    private static org.jsoup.nodes.Element card(String html, String id) {
+        var cards = org.jsoup.Jsoup.parse(html).select("[data-endpoint-id='" + id + "']");
+        assertThat(cards).hasSize(1);
+        return cards.first();
+    }
+
+    private static void assertProbeMetric(org.jsoup.nodes.Element scope, String metric, String label, String status, String state) {
+        var item = scope.select("[data-probe-metric=" + metric + "]");
+        assertThat(item).hasSize(1);
+        assertThat(item.first().classNames()).contains(state);
+        assertThat(item.select(".cap-label").eachText()).containsExactly(label);
+        assertThat(item.select(".cap-val").eachText()).containsExactly(status);
     }
 
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)
@@ -253,7 +265,7 @@ class EndpointIT {
         String[] args = {"--server.port=0", "--spring.datasource.url=" + URL, "--spring.datasource.username=" + USER,
                 "--spring.datasource.password=" + PASSWORD, "--spring.datasource.hikari.schema=" + SCHEMA,
                 "--spring.flyway.default-schema=" + SCHEMA};
-        try (var context = new SpringApplicationBuilder(App.class).profiles("test").run(args)) {
+        try (var context = new SpringApplicationBuilder(App.class).profiles("test").properties(TestCredentialKeys.properties()).run(args)) {
             EndpointService restarted = context.getBean(EndpointService.class);
             assertThat(restarted.current(id).revision).isEqualTo(5);
             assertThat(restarted.current(id).name).isEqualTo("retained with blank password");

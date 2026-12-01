@@ -37,6 +37,7 @@ final class TimedRemoteFileClient implements RemoteFileClient {
         } finally { synchronized (this) { running[0] = false; deadline.cancel(false); } }
     }
     @Override public List<Entry> list(String path) throws IOException { return io(() -> client.list(path)); }
+    @Override public List<Entry> listForPublication(String path) throws IOException { return io(() -> client.listForPublication(path)); }
     @Override public Entry lstat(String path) throws IOException { return io(() -> client.lstat(path)); }
     @Override public void read(String path, OutputStream target) throws IOException {
         io(() -> {

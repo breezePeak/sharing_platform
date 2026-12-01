@@ -23,6 +23,9 @@ jobs:
           java-version: '11'
           cache: maven
           cache-dependency-path: sharing_platform/pom.xml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       # Start an isolated native server; no Docker service or customer database.
       - name: Build and start pinned PostgreSQL
         shell: bash
@@ -46,8 +49,38 @@ jobs:
           "$RUNNER_TEMP/pgsql/bin/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --auth=scram-sha-256 --pwfile="$RUNNER_TEMP/pg-password"
           "$RUNNER_TEMP/pgsql/bin/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/postgres.log" -o "-h 127.0.0.1 -p $PGPORT" -w start
           "$RUNNER_TEMP/pgsql/bin/createdb" sharing_platform_test
+          echo "TEST_PG_BIN=$RUNNER_TEMP/pgsql/bin" >> "$GITHUB_ENV"
+      - name: Configure Chromium test executable
+        run: |
+          browser="$(command -v google-chrome)"
+          test -x "$browser"
+          echo "TEST_BROWSER_EXE=$browser" >> "$GITHUB_ENV"
+          "$browser" --version
+      - name: Run console JavaScript tests
+        run: |
+          node src/test/js/console.test.cjs
+          node src/test/js/task-refresh.test.cjs
       - name: Compile, unit test, package and run real database integration tests
         run: ./mvnw -B clean verify
+      - name: Require complete Surefire and Failsafe results
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          for suite in ("surefire", "failsafe"):
+              reports = list(Path(f"target/{suite}-reports").glob("TEST-*.xml"))
+              if not reports:
+                  raise SystemExit(f"No {suite} reports")
+              totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
+              for report in reports:
+                  result = ElementTree.parse(report).getroot()
+                  for key in totals:
+                      totals[key] += int(result.attrib[key])
+              print(suite, totals)
+              if not totals["tests"] or any(totals[key] for key in ("failures", "errors", "skipped")):
+                  raise SystemExit(f"Incomplete {suite} results")
+          PY
       - name: Stop test database
         if: always()
         run: |

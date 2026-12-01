@@ -97,11 +97,17 @@ public class TaskService {
 
     public ObjectNode parseJson(String raw) {
         limit(raw);
-        try {
-            JsonNode node = json.readTree(raw);
+        try (var parser = json.getFactory().createParser(raw)) {
+            int depth = 0;
+            for (var token = parser.nextToken(); token != null; token = parser.nextToken()) {
+                if (token.isStructStart() && ++depth > 32) throw invalid();
+                if (token.isStructEnd()) depth--;
+            }
+            JsonNode node = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(raw);
             if (node == null || !node.isObject()) throw invalid();
             return (ObjectNode) node;
-        } catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw invalid(); }
+        } catch (java.io.IOException e) { throw invalid(); }
     }
 
     public ObjectNode parseXml(String raw) {

@@ -102,6 +102,7 @@ class TaskCoreIT {
     }
 
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
+        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
@@ -298,12 +299,26 @@ class TaskCoreIT {
         String body = request("private");
         var accepted = service.accept("test", service.parseJson(body), body, "JSON");
         mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId).header("X-Caller-Id", "outsider"))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"));
         mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId).header("X-Caller-Id", "test"))
-                .andExpect(status().isOk());
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"));
         mvc.perform(get("/api/transfers/tasks/" + accepted.taskRecordId + "/files").header("X-Caller-Id", "test"))
-                .andExpect(status().isOk());
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"));
         assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='no-caller'", Integer.class)).isZero();
+    }
+
+    @Test void malformedJsonIsRejectedBeforeTaskCreation() throws Exception {
+        String valid = request("invalid-json");
+        for (String malformed : List.of(valid + "{}", "{\"taskId\":\"duplicate\"," + valid.substring(1),
+                "{\"metadata\":" + "[".repeat(33) + "0" + "]".repeat(33) + "}")) {
+            mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "test")
+                    .contentType("application/json").content(malformed))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_TASK"));
+        }
+        mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "test")
+                .contentType("application/json").content(new byte[] {(byte) 0xFF}))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_TASK"));
+        assertThat(db.queryForObject("SELECT count(*) FROM transfer_task WHERE external_task_id='invalid-json'", Integer.class)).isZero();
     }
 
     @Test void requestLimitPrecedesBodyBindingForLengthAndChunked() throws Exception {

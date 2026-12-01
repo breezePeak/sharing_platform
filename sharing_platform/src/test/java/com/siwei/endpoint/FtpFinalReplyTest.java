@@ -12,7 +12,7 @@ import static org.assertj.core.api.Assertions.*;
 class FtpFinalReplyTest {
     @Test void aClosedDataStreamWithNegativeFinalReplyIsStillFailure() throws Exception {
         try (NegativeReplyServer server = new NegativeReplyServer()) {
-            CredentialCipher cipher = new CredentialCipher(new com.siwei.config.DatabaseProperties(null, null, "fixture-db-password"));
+            CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
             EndpointRevision r = new EndpointRevision(); r.id = "test"; r.protocol = EndpointRevision.Protocol.FTP;
             r.auth = EndpointRevision.Auth.PASSWORD; r.host = "127.0.0.1"; r.port = server.socket.getLocalPort();
             r.username = "tester"; r.secret = cipher.encrypt("test-only", r.id);

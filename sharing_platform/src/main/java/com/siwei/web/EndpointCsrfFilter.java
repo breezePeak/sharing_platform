@@ -17,6 +17,7 @@ public class EndpointCsrfFilter extends OncePerRequestFilter {
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         String path = org.springframework.web.util.UrlPathHelper.defaultInstance.getPathWithinApplication(request);
+        if (path.startsWith("/api/")) response.setHeader("Cache-Control", "no-store");
         if (path.equals("/services") || path.startsWith("/services/") || path.equals("/config") || path.startsWith("/config/")
                 || path.equals("/tasks") || path.startsWith("/tasks/")) {
             response.setHeader("Cache-Control", "no-store");

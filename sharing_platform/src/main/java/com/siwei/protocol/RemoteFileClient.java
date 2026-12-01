@@ -19,6 +19,7 @@ public interface RemoteFileClient extends AutoCloseable {
         }
     }
     List<Entry> list(String path) throws IOException;
+    default List<Entry> listForPublication(String path) throws IOException { return list(path); }
     Entry lstat(String path) throws IOException;
     void read(String path, OutputStream target) throws IOException;
     void write(String path, InputStream source) throws IOException;

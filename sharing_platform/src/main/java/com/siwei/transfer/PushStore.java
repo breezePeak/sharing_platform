@@ -49,7 +49,9 @@ public class PushStore {
     public void uploadStarted(Task task, TransferFileRecord file) {
         TransferTaskRecord record = executing(task);
         record.currentFile = file.product + "/" + file.path;
-        files.findById(new TransferPathId(task.taskRecordId, file.product, file.path)).orElseThrow().effectiveUploadedBytes = 0;
+        TransferFileRecord current = files.findById(new TransferPathId(task.taskRecordId, file.product, file.path)).orElseThrow();
+        current.effectiveUploadedBytes = 0;
+        current.uploadIntent = true;
     }
     public void manifestIntent(Task task) {
         TransferTaskRecord record = executing(task); record.pushManifestIntent = true; record.phase = "PUBLISHING";

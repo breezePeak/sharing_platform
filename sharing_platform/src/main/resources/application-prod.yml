@@ -1,5 +1,11 @@
 server:
   servlet:
     session:
+      tracking-modes: cookie
       cookie:
         secure: true
+management:
+  endpoints:
+    jmx:
+      exposure:
+        exclude: "*"
