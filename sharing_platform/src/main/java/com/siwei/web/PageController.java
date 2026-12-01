@@ -141,6 +141,15 @@ public class PageController {
         return "task :: summary";
     }
 
+    @GetMapping("/tasks/{id}/timeline")
+    String timeline(@PathVariable String id, @RequestParam(defaultValue = "0") int page, Model model) {
+        if (page < 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_PAGE");
+        var task = console.task(id);
+        model.addAttribute("task", task);
+        page(model, console.details(id, (String) task.get("direction"), "timeline", page), page);
+        return "task :: timelineRows";
+    }
+
     @PostMapping("/tasks/{id}/notifications/{notice}/resend")
     String resend(@PathVariable String id, @PathVariable String notice, @RequestParam String nonce, HttpServletRequest request) {
         String before = console.notificationState(id, notice);
