@@ -369,7 +369,11 @@
         </div>
 
         <!-- 视图 3：通知、回执与运维操作时间线 -->
-        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'timeline'}">
+        <div class="table-wrap" th:if="${!#lists.isEmpty(rows) && view == 'timeline'}"
+             th:attr="data-status-url=@{/tasks/{id}/timeline(id=${task.id},page=${page})},data-refresh-ms=${refresh}"
+             data-status-selector="[data-task-timeline]">
+          <div class="alert alert-danger" data-refresh-warning hidden>通知状态刷新失败</div>
+          <div data-task-timeline th:fragment="timelineRows">
           <table class="data-table">
             <thead>
               <tr>
@@ -404,16 +408,17 @@
                 </td>
                 <td class="col-right">
                   <form method="post" class="inline-form"
-                        th:if="${row.kind == 'NOTICE' && (row.status == 'NEEDS_ATTENTION' || row.status == 'RETRY_WAIT')}"
+                        th:if="${row.kind == 'NOTICE' && (row.status == 'NEEDS_ATTENTION' || row.status == 'RETRY_WAIT' || (row.event == 'PRECHECK' && row.status == 'ACKED' && !row.resent))}"
                         th:action="@{/tasks/{id}/notifications/{notice}/resend(id=${task.id},notice=${row.id})}">
                     <input type="hidden" name="_csrf" th:value="${csrfToken}">
                     <input type="hidden" name="nonce" th:value="${operationNonce}">
-                    <button type="submit" class="btn btn-secondary btn-sm">补发原通知</button>
+                    <button type="submit" class="btn btn-secondary btn-sm" th:text="${row.event == 'PRECHECK' ? '重发 doAsk' : '补发原通知'}">补发原通知</button>
                   </form>
                 </td>
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </section>
 

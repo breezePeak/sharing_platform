@@ -211,10 +211,11 @@ public class ConsoleQueryService {
         long offset = (long) PAGE_SIZE * page;
         if ("timeline".equals(view)) {
             return db.rows("SELECT * FROM (SELECT n.id,n.created_at AS happened,'NOTICE' AS kind,n.stage AS event,n.status,n.last_error AS reason,"
-                    + "n.attempts,n.transfer_id FROM transfer_notification n WHERE " + NOTICES
-                    + " UNION ALL SELECT cast(p.id AS varchar),p.created_at,'RECEIPT',p.outcome,p.outcome,NULL,0,p.transfer_id "
+                    + "n.attempts,n.transfer_id,EXISTS (SELECT 1 FROM console_operation a WHERE a.object_id=n.id AND a.action='RESEND' AND a.result='ACCEPTED') AS resent "
+                    + "FROM transfer_notification n WHERE " + NOTICES
+                    + " UNION ALL SELECT cast(p.id AS varchar),p.created_at,'RECEIPT',p.outcome,p.outcome,NULL,0,p.transfer_id,false "
                     + "FROM pull_receipt p JOIN pull_task_transfer x ON x.transfer_id=p.transfer_id WHERE x.task_id=? "
-                    + "UNION ALL SELECT a.id,a.occurred_at,'OPERATION',a.action,a.result,a.actor,0,NULL "
+                    + "UNION ALL SELECT a.id,a.occurred_at,'OPERATION',a.action,a.result,a.actor,0,NULL,false "
                     + "FROM console_operation a WHERE a.object_id=? OR a.object_id IN (SELECT n.id FROM transfer_notification n WHERE " + NOTICES + ")) events "
                     + "ORDER BY happened DESC,id DESC LIMIT ? OFFSET ?", id, id, id, id, id, id, PAGE_SIZE + 1, offset);
         }
@@ -240,7 +241,7 @@ public class ConsoleQueryService {
 
     public boolean resend(String task, String notice) {
         return db.update("UPDATE transfer_notification n SET status='PENDING',next_attempt_at=now() WHERE "
-                + NOTICES + " AND n.id=? AND n.status IN ('NEEDS_ATTENTION','RETRY_WAIT') AND n.claim_id IS NULL", task, task, notice) == 1;
+                + NOTICES + " AND n.id=? AND (n.status IN ('NEEDS_ATTENTION','RETRY_WAIT') OR (n.stage='PRECHECK' AND n.status='ACKED')) AND n.claim_id IS NULL", task, task, notice) == 1;
     }
 
     public boolean recheck(String task) {
