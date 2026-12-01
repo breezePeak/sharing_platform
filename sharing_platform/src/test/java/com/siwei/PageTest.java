@@ -34,6 +34,8 @@ class PageTest {
             mvc.perform(get(page)).andExpect(status().isOk())
                     .andExpect(content().string(containsString(page.equals("/services") ? "暂无配置服务" : "当前筛选下暂无任务")))
                     .andExpect(content().string(containsString("/css/app.css")))
+                    .andExpect(content().string(containsString("data-scan-url=\"/services/scan-alerts\"")))
+                    .andExpect(content().string(containsString("data-ftp-url=\"/services/ftp-health\"")))
                     .andExpect(content().string(not(containsString("/login"))));
         }
         mvc.perform(get("/")).andExpect(redirectedUrl("/services"));

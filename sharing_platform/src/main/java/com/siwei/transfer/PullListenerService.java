@@ -371,6 +371,16 @@ public class PullListenerService {
     }
 
     @Transactional(readOnly = true)
+    public List<Map<String, Object>> recentDiscoveries() {
+        return db.rows("SELECT s.id,s.listener_id,s.discovered_file_count,"
+                + "(SELECT t.id FROM pull_listener_run_task a JOIN transfer_task t ON t.id=a.task_id "
+                + "WHERE a.run_id=s.id ORDER BY t.created_at DESC,t.id DESC LIMIT 1) AS task_id "
+                + "FROM pull_listener_run s "
+                + "WHERE discovered_file_count>0 AND ended_at>=now()-interval '10 minutes' "
+                + "ORDER BY ended_at DESC,id DESC LIMIT 100");
+    }
+
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> runTasks(String id, String run) {
         require("SELECT id FROM pull_listener_run WHERE listener_id=? AND id=?", id, run);
         return db.rows("SELECT t.id,t.external_task_id,t.trigger_type,t.status,t.acceptance_status,t.error_type "

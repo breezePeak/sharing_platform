@@ -138,4 +138,58 @@ pathInput.value = "incoming/a/sub";
 pathInput.emit("input");
 assert.equal(inheritBox.classList.contains("check-highlight"), true);
 
-process.stdout.write("Console protocol linkage, submit sanitization and listener preview passed.\n");
+async function checkAlerts() {
+    const ftp = makeField({ hidden: true });
+    const ftpMessage = makeField();
+    const scan = makeField({ hidden: true });
+    const scanMessage = makeField();
+    const dismiss = makeField();
+    const panel = makeField({
+        dataset: { scanUrl: "/scan", ftpUrl: "/ftp", csrf: "token" },
+        querySelector: selector => ({
+            "[data-ftp-alert]": ftp, "[data-ftp-message]": ftpMessage,
+            "[data-scan-alert]": scan, "[data-scan-message]": scanMessage, "[data-dismiss-scan]": dismiss
+        })[selector]
+    });
+    const timers = new Map();
+    const storage = new Map();
+    const runs = [{ id: "first", discovered_file_count: 2 }];
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    const tick = async delay => {
+        timers.get(delay)();
+        await flush();
+    };
+    runInNewContext(source, {
+        document: { ...document, querySelector: selector => selector === "[data-console-alerts]" ? panel : null },
+        window: {}, URLSearchParams,
+        sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+        setTimeout: (callback, delay) => timers.set(delay, callback),
+        fetch: async (url, options) => {
+            if (url === "/scan") return { ok: true, json: async () => runs };
+            if (options.method === "POST") {
+                assert.equal(options.body.get("_csrf"), "token");
+                return { ok: true, json: async () => ({ pending: true, failures: [] }) };
+            }
+            return { ok: true, json: async () => ({ pending: false, failures: ["仓库 FTP"] }) };
+        }
+    });
+    await flush();
+    assert.equal(scan.hidden, false);
+    assert.match(scanMessage.textContent, /2 个新文件/);
+    assert.equal(ftp.hidden, true);
+    await tick(1000);
+    assert.equal(ftp.hidden, false);
+    assert.match(ftpMessage.textContent, /仓库 FTP/);
+    dismiss.emit("click");
+    await tick(2000);
+    assert.equal(scan.hidden, true);
+    runs.push({ id: "second", discovered_file_count: 1 });
+    await tick(2000);
+    assert.equal(scan.hidden, false);
+    assert.match(scanMessage.textContent, /1 个新文件/);
+}
+
+checkAlerts().then(() => process.stdout.write("Console forms and alerts passed.\n")).catch(error => {
+    process.stderr.write(String(error.stack) + "\n");
+    process.exitCode = 1;
+});

@@ -180,4 +180,71 @@
             /* 忽略无权限剪贴板异常 */
         }
     });
+
+    const alerts = document.querySelector("[data-console-alerts]");
+    if (alerts) {
+        const ftpAlert = alerts.querySelector("[data-ftp-alert]");
+        const ftpMessage = alerts.querySelector("[data-ftp-message]");
+        const scanAlert = alerts.querySelector("[data-scan-alert]");
+        const scanMessage = alerts.querySelector("[data-scan-message]");
+        const storageKey = "dismissed-scan-runs:" + alerts.dataset.scanUrl;
+        let dismissed = [];
+        let unseen = [];
+        try { dismissed = JSON.parse(sessionStorage.getItem(storageKey) || "[]"); } catch {}
+
+        async function load(url, options) {
+            const response = await fetch(url, { cache: "no-store", ...options });
+            if (!response.ok) throw new Error("Console alert status unavailable");
+            return response.json();
+        }
+
+        function show(panel, message, value) {
+            if (message.textContent !== value) message.textContent = value;
+            panel.hidden = !value;
+        }
+
+        async function refreshScans() {
+            try {
+                if (document.hidden) return;
+                const runs = await load(alerts.dataset.scanUrl);
+                dismissed = dismissed.filter(id => runs.some(run => run.id === id));
+                unseen = runs.filter(run => !dismissed.includes(run.id));
+                const count = unseen.reduce((total, run) => total + run.discovered_file_count, 0);
+                const target = unseen.find(run => run.task_id) || unseen[0];
+                if (target) {
+                    scanMessage.href = target.task_id
+                        ? "/tasks/" + encodeURIComponent(target.task_id)
+                        : "/config/listeners/" + encodeURIComponent(target.listener_id)
+                            + "/runs/" + encodeURIComponent(target.id) + "/tasks";
+                }
+                show(scanAlert, scanMessage, count ? `监听扫描发现 ${count} 个新文件` : "");
+            } catch {
+                // Keep the last visible notice and retry on the next poll.
+            } finally {
+                setTimeout(refreshScans, 2000);
+            }
+        }
+
+        async function checkFtp(start) {
+            try {
+                const status = await load(alerts.dataset.ftpUrl, start ? {
+                    method: "POST", body: new URLSearchParams({ _csrf: alerts.dataset.csrf })
+                } : undefined);
+                const failures = status.failures;
+                show(ftpAlert, ftpMessage, failures.length ? `FTP 连接检查失败：${failures.join("、")}` : "");
+                if (status.pending) setTimeout(() => checkFtp(false), 1000);
+            } catch {
+                show(ftpAlert, ftpMessage, "无法获取 FTP 连接检查结果，请稍后刷新页面。");
+            }
+        }
+
+        alerts.querySelector("[data-dismiss-scan]").addEventListener("click", () => {
+            dismissed.push(...unseen.map(run => run.id));
+            try { sessionStorage.setItem(storageKey, JSON.stringify(dismissed)); } catch {}
+            unseen = [];
+            show(scanAlert, scanMessage, "");
+        });
+        refreshScans();
+        checkFtp(true);
+    }
 })();

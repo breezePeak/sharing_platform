@@ -2,6 +2,8 @@
 
 工程位于 `sharing_platform/`。使用 **JDK 11 / Spring Boot 2.7.18、Spring Data JPA、直接连接 PostgreSQL、页面无需登录**，不引入 Spring Security。PR2 新增 FTP/SFTP 连接配置、版本化加密凭据和异步真实能力检测；PR3 新增任务接入骨架与通知队列；PR4 接入真实 PUSH；PR5 接入单次 PULL、版本去重和业务验收。PR6 接入周期监听和手动扫描。
 
+日常启动、页面操作和调用示例见[使用手册](doc/使用手册.md)。
+
 ## 环境与数据库准备
 
 需要完整 JDK 11，设置 `JAVA_HOME` 并确认 `java -version`、`javac -version` 均为 11。Maven Wrapper 固定 Maven 3.9.11，首次运行需要访问 Maven Central。运行 JavaScript 验收另需 Node.js。Boot 2.7.18 为 JDK 11 兼容版本，维护风险见部署文档。
@@ -112,7 +114,7 @@ PUSH 使用配置的调用方、连接范围和通知路由。网页绑定选择
 
 PULL 使用统一任务入口，可引用管理员配置的稳定 `sourceId` 或已登记的 `listenerId`。数据单元、扫描层级、BASIC/HASH、就绪规则、交付根和业务访问映射由来源配置决定。一次调用只处理本次范围。缺少就绪条件时由原任务的 `nextRunAt` 重查。来源配置及 HASH 清单格式见 [任务接口契约](doc/contracts/transfer-api.md#pull-来源配置与源清单)。
 
-数据在 `tmp/transferId/` 下载、校验后发布到 `pending/transferId/`；接收端只消费含有效 `.sharing-complete` 的目录。通知给出配置映射下的 `dataLocation`，需由部署方配置共享挂载或读取服务并验证业务平台确实可访问；应用不会自动暴露本机目录。下载完成后保持待验收，配置的接收方通过 `POST /api/sharing/pull/confirmations` 提交结果；验收先于通知 ACK 也有效。原数据与已发布目录默认保留。
+数据在 `tmp/transferId/` 下载和校验，随后发布到 `pending/transferId/`。接收端只消费含有效 `.sharing-complete` 的目录。部署方配置并验证业务方可访问的共享地址。新拉取任务在中心 `doComplete` 送达后完成通知流程。`POST /api/sharing/pull/confirmations` 适用于按旧回调配置受理的历史任务。原数据与已发布目录默认保留。
 
 PR5 的生产迁移为 `V5__pull_deliveries.sql`。关闭新拉取可设置 `platform.pulls.intake-enabled=false`，保留处理器、查询、通知及回执。实现与验收证据见 [PR5 实施记录](doc/pr/PR-05_实施记录.md)。
 

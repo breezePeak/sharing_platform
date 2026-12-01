@@ -69,6 +69,19 @@
       <span class="sidebar-proto-tags">FTP · FTPS · SFTP</span>
     </div>
   </aside>
+  <section class="console-alerts" aria-label="平台消息" data-console-alerts
+           th:if="${session.endpointCsrf != null}"
+           th:attr="data-scan-url=@{/services/scan-alerts},data-ftp-url=@{/services/ftp-health},data-csrf=${session.endpointCsrf}">
+    <div class="alert alert-warning" data-ftp-alert role="status" hidden>
+      <span data-ftp-message></span>
+      <a th:href="@{/config/endpoints}">连接管理</a>
+    </div>
+    <div class="alert alert-info" data-scan-alert role="status" hidden>
+      <a data-scan-message></a>
+      <a th:href="@{/config/routes#pull-config}">查看监听</a>
+      <button type="button" class="btn btn-secondary" data-dismiss-scan>知道了</button>
+    </div>
+  </section>
 </th:block>
 
 <!-- 窄屏导航展开按钮 -->

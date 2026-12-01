@@ -1,6 +1,7 @@
 package com.siwei.transfer;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.siwei.endpoint.Endpoint;
 import com.siwei.endpoint.EndpointRevision;
 import com.siwei.protocol.RemoteFileClientFactory;
@@ -155,16 +156,33 @@ public class PullListenerScanner {
             throw TaskService.error(org.springframework.http.HttpStatus.CONFLICT, "SCAN_SUPERSEDED");
         boolean initialize = current.get("initialized_at") == null;
         boolean baseline = initialize && "BASELINE_ONLY".equals(current.get("initial_mode"));
-        int versions = 0, waiting = 0, created = 0, reused = 0;
+        Map<String, Set<String>> previousFiles = new HashMap<>();
+        for (var row : db.rows("SELECT candidate_key,observed_files FROM pull_listener_candidate "
+                + "WHERE listener_id=? AND revision=? AND last_run_id IS NOT NULL", run.listener, run.version)) {
+            Set<String> files = new HashSet<>();
+            pulls.parseConfig((String) row.get("observed_files")).forEach(file -> files.add(file.asText()));
+            previousFiles.put((String) row.get("candidate_key"), files);
+        }
+        int versions = 0, waiting = 0, created = 0, reused = 0, discovered = 0;
         String task = null;
         Set<String> reusedTasks = new HashSet<>();
         for (var entry : observations.entrySet()) {
             String path = entry.getKey();
             ObjectNode observation = entry.getValue();
             String reason = pulls.recordObservation(endpoint.id, path, config, observation, run.started);
-            db.update("INSERT INTO pull_listener_candidate(listener_id,revision,candidate_key,last_run_id) VALUES (?,?,?,?) "
-                    + "ON CONFLICT(listener_id,revision,candidate_key) DO UPDATE SET last_run_id=excluded.last_run_id",
-                    run.listener, run.version, PullProcessor.candidateKey(endpoint.id, path, config), run.id);
+            String candidate = PullProcessor.candidateKey(endpoint.id, path, config);
+            var files = JsonNodeFactory.instance.arrayNode();
+            Set<String> previous = previousFiles.getOrDefault(candidate, Set.of());
+            for (var file : observation.path("files")) {
+                String name = file.path("path").asText();
+                boolean seen = previous.contains(name);
+                if (file.path("notReady").asBoolean() && !seen) continue;
+                files.add(name);
+                if (!baseline && !seen) discovered++;
+            }
+            db.update("INSERT INTO pull_listener_candidate(listener_id,revision,candidate_key,last_run_id,observed_files) VALUES (?,?,?,?,?) "
+                    + "ON CONFLICT(listener_id,revision,candidate_key) DO UPDATE SET last_run_id=excluded.last_run_id,observed_files=excluded.observed_files",
+                    run.listener, run.version, candidate, run.id, files.toString());
             PullProcessor.Version version = PullProcessor.version(endpoint.id, path, config, observation);
             if (baseline) {
                 versions += db.update("INSERT INTO pull_listener_baseline(listener_id,revision,delivery_key) VALUES (?,?,?) ON CONFLICT DO NOTHING",
@@ -197,9 +215,9 @@ public class PullListenerScanner {
         Timestamp now = Timestamp.from(clock.instant());
         if (initialize) db.update("UPDATE pull_listener SET initialized_at=?,initialized_revision=? WHERE id=?", now, run.version, run.listener);
         db.update("UPDATE pull_listener_run SET status=?,ended_at=?,candidate_count=?,waiting_count=?,new_version_count=?,"
-                + "created_count=?,reused_count=?,created_task_count=?,reused_task_count=? WHERE id=?",
+                + "created_count=?,reused_count=?,created_task_count=?,reused_task_count=?,discovered_file_count=? WHERE id=?",
                 baseline ? "BASELINED" : "SUCCEEDED", now, observations.size(), waiting, versions, created, reused,
-                task == null ? 0 : 1, reusedTasks.size(), run.id);
+                task == null ? 0 : 1, reusedTasks.size(), discovered, run.id);
     }
 
     private void linkRun(String run, String task) {

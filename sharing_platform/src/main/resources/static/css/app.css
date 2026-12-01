@@ -1470,6 +1470,18 @@ progress.bar::-moz-progress-bar {
 .alert-warning { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-fg); }
 .alert-danger { background: var(--danger-bg); border-color: var(--danger-bd); color: var(--danger-fg); }
 
+.console-alerts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30;
+  width: min(460px, calc(100% - 32px));
+}
+.console-alerts .alert { align-items: center; flex-wrap: wrap; box-shadow: var(--shadow-md); }
+.console-alerts .alert span { flex: 1 1 180px; overflow-wrap: anywhere; }
+.console-alerts .alert [data-scan-message] { flex: 1 1 180px; overflow-wrap: anywhere; }
+.console-alerts .alert a { text-decoration: underline; }
+
 /* ==================== 表单体系 ==================== */
 .form-container {
   max-width: 960px;

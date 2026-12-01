@@ -535,7 +535,14 @@ class PullIT {
             var config = configured(source);
             config.setScanDepth(2); config.setStableObservations(3); config.setObservationSeconds(30);
             String listener = listener(source, 60, "IMPORT_EXISTING");
-            manualScan(listener);
+            var first = manualScan(listener);
+            assertThat(first).containsEntry("discovered_file_count", 2).containsEntry("created_count", 0);
+            var alerts = json.readTree(mvc.perform(get("/services/scan-alerts")).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString());
+            assertThat(alerts).anySatisfy(alert -> {
+                assertThat(alert.path("id").asText()).isEqualTo(first.get("id"));
+                assertThat(alert.path("discovered_file_count").asInt()).isEqualTo(2);
+            });
             assertThat(stability(source, "/incoming/north/a.bin")).isEqualTo(1);
             clock.advance(30);
             Files.delete(north.resolve("a.bin"));
@@ -549,15 +556,16 @@ class PullIT {
                 }).when(remote).list("/incoming/south");
                 return remote;
             }).when(clients).connect(any());
-            assertThat(manualScan(listener).get("status")).isEqualTo("FAILED");
+            assertThat(manualScan(listener)).containsEntry("status", "FAILED").containsEntry("discovered_file_count", 0);
             assertThat(stability(source, "/incoming/north/a.bin")).isEqualTo(1);
             assertThat(stability(source, "/incoming/south/b.bin")).isEqualTo(1);
             partial.set(false);
-            manualScan(listener);
+            assertThat(manualScan(listener).get("discovered_file_count")).isEqualTo(0);
             assertThat(stability(source, "/incoming/north/a.bin")).isZero();
             assertThat(stability(source, "/incoming/south/b.bin")).isEqualTo(2);
             Files.writeString(north.resolve("a.bin"), "new content size");
-            clock.advance(30); manualScan(listener);
+            clock.advance(30);
+            assertThat(manualScan(listener).get("discovered_file_count")).isEqualTo(1);
             assertThat(stability(source, "/incoming/north/a.bin")).isEqualTo(1);
             assertThat(stability(source, "/incoming/south/b.bin")).isEqualTo(3);
             assertThat(listenerTasks(listener)).isEmpty();
@@ -566,6 +574,40 @@ class PullIT {
             assertThat(listenerTasks(listener).get(0)).isNotBlank();
             clock.advance(60); manualScan(listener);
             assertThat(latest(listener).get("created_count")).isEqualTo(1);
+        }
+    }
+
+    @Test void consoleChecksEnabledFtpLoginsWithoutWritingRemoteFiles() throws Exception {
+        try (var ftp = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
+            byte[] sample = Files.readAllBytes(remoteRoot.resolve("sample.bin"));
+            EndpointForm form = ftp.form(EndpointRevision.Protocol.FTP);
+            form.name = "正常的 FTP";
+            endpoints.save(null, form);
+            form.name = "密码错误的 FTP";
+            form.password = "wrong-test-password";
+            endpoints.save(null, form);
+            form.name = "停用的 FTP";
+            form.enabled = false;
+            endpoints.save(null, form);
+
+            var visit = mvc.perform(get("/services")).andExpect(status().isOk()).andReturn();
+            var session = (org.springframework.mock.web.MockHttpSession) visit.getRequest().getSession(false);
+            String csrf = (String) session.getAttribute(com.siwei.web.EndpointCsrfFilter.TOKEN);
+            mvc.perform(post("/services/ftp-health").session(session)).andExpect(status().isForbidden());
+            mvc.perform(post("/services/ftp-health").session(session).param("_csrf", csrf)).andExpect(status().isOk());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            JsonNode result;
+            do {
+                result = json.readTree(mvc.perform(get("/services/ftp-health")).andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+                if (result.path("pending").asBoolean()) Thread.sleep(50);
+            } while (result.path("pending").asBoolean() && System.nanoTime() < deadline);
+            assertThat(result.path("pending").asBoolean()).isFalse();
+            assertThat(result.path("failures").toString()).contains("密码错误的 FTP").doesNotContain("正常的 FTP", "停用的 FTP");
+            try (var files = Files.walk(remoteRoot)) {
+                assertThat(files).containsExactlyInAnyOrder(remoteRoot, remoteRoot.resolve("probe"), remoteRoot.resolve("sample.bin"));
+            }
+            assertThat(Files.readAllBytes(remoteRoot.resolve("sample.bin"))).isEqualTo(sample);
         }
     }
 

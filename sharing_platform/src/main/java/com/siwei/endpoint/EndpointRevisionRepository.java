@@ -12,6 +12,10 @@ public interface EndpointRevisionRepository extends JpaRepository<EndpointRevisi
     Optional<EndpointRevision> findByEndpointIdAndRevision(String endpointId, long revision);
     List<EndpointRevision> findBySecretIsNotNull();
 
+    @Query("select r from EndpointRevision r, Endpoint e where e.enabled = true and r.protocol in :protocols "
+            + "and r.endpointId = e.id and r.revision = e.revision order by r.name, e.id")
+    List<EndpointRevision> findEnabledConnections(@Param("protocols") Set<EndpointRevision.Protocol> protocols);
+
     @Modifying
     @Query(value = "UPDATE endpoint_revision SET password_secret=:replacement WHERE id=:id AND password_secret=:original", nativeQuery = true)
     int replaceSecret(@Param("id") String id, @Param("original") String original, @Param("replacement") String replacement);
