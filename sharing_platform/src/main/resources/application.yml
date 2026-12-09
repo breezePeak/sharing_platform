@@ -20,12 +20,19 @@ spring:
     cache: true
   mvc:
     log-request-details: false
+  web:
+    resources:
+      chain:
+        strategy:
+          content:
+            enabled: true
+            paths: /js/console*.js,/js/task-refresh*.js
   task:
     scheduling:
       pool:
         size: 2
 server:
-  address: ${SERVER_ADDRESS:127.0.0.1}
+  address: ${SERVER_ADDRESS:0.0.0.0}
   tomcat:
     max-http-form-post-size: 16KB
   error:

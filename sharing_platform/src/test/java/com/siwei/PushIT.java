@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.sql.DriverManager;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,6 +45,8 @@ class PushIT {
     private static final Path SOURCE;
     private static final AtomicBoolean refusePrecheckAck = new AtomicBoolean();
     private static final AtomicBoolean refuseCompleteAck = new AtomicBoolean();
+    private static final String SLOW_XML_PUSH = "xml-slow-callback";
+    private static volatile CountDownLatch slowAskReceived, releaseSlowAsk;
     private static HttpServer receiver;
     static {
         try { SOURCE = Files.createTempDirectory("push-it-source-"); }
@@ -66,8 +70,14 @@ class PushIT {
             for (String path : List.of("/doAsk", "/doComplete")) {
                 receiver.createContext(path, exchange -> {
                     try {
-                        exchange.getRequestBody().readAllBytes();
-                        exchange.sendResponseHeaders(204, -1);
+                        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                        boolean slow = body.contains("<taskId>" + SLOW_XML_PUSH + "</taskId>");
+                        if (slow && path.equals("/doAsk")) {
+                            slowAskReceived.countDown();
+                            try { releaseSlowAsk.await(15, TimeUnit.SECONDS); }
+                            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        }
+                        exchange.sendResponseHeaders(slow ? 503 : 204, -1);
                     } finally { exchange.close(); }
                 });
             }
@@ -77,11 +87,9 @@ class PushIT {
     }
 
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
-        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
-        p.add("platform.endpoints.local-roots.source", () -> SOURCE.toString());
         p.add("platform.transfers.callers.push.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
         p.add("platform.transfers.callers.push.xml-feedback-url", () -> "http://127.0.0.1:" + receiverPort() + "/doAsk");
         p.add("platform.transfers.callers.push.xml-completion-url", () -> "http://127.0.0.1:" + receiverPort() + "/doComplete");
@@ -95,6 +103,7 @@ class PushIT {
     @Autowired TaskService tasks;
     @Autowired TaskWorker worker;
     @Autowired NotificationDispatcher notifications;
+    @Autowired TransferCallers transferCallers;
     @Autowired TransferSettings transferSettings;
     @Autowired MockMvc mvc;
     @Autowired RemoteFileClientFactory clients;
@@ -112,22 +121,28 @@ class PushIT {
         Files.writeString(first.resolve("nested/a.bin"), "first payload");
         Files.writeString(second.resolve("b.bin"), "second payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             String revisionId = revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id;
             Task task = task(endpointId, revisionId);
+            task.taskId = "推送任务 " + protocol;
+            db.update("UPDATE transfer_task SET external_task_id=? WHERE id=?", task.taskId, task.taskRecordId);
             TaskProcessor.Result precheck = push.process(task);
             assertThat(precheck.status).describedAs("precheck: %s / %s", precheck.errorType, precheck.errorDetail)
                     .isEqualTo("WAITING_FEEDBACK");
-            assertThat(Files.exists(remoteRoot.resolve("deliver/weather/" + task.taskRecordId + "/_READY"))).isFalse();
+            assertThat(remoteRoot.resolve("deliver/weather/" + task.taskRecordId).resolve(task.taskId + ".ok")).doesNotExist();
             task.phase = "PRECHECK_ACKED";
             assertThat(push.process(task).status).isEqualTo("SUCCEEDED");
             Path delivered = remoteRoot.resolve("deliver/weather/" + task.taskRecordId);
             assertThat(Files.readString(delivered.resolve("p1/nested/a.bin"))).isEqualTo("first payload");
             assertThat(Files.readString(delivered.resolve("p2/b.bin"))).isEqualTo("second payload");
             assertThat(Files.isDirectory(delivered.resolve("p1/empty"))).isTrue();
-            assertThat(Files.readString(delivered.resolve("_READY"))).contains("taskId=" + task.taskRecordId, "productCount=2");
-            assertThat(Files.readString(delivered.resolve("_manifest.xml"))).contains("<directory path=\"p1/empty\"/>", "sha256=");
+            assertThat(delivered.resolve(task.taskId + ".ok")).isEmptyFile();
+            assertThat(delivered.resolve("_READY")).doesNotExist();
+            assertThat(Files.readString(delivered.resolve("_manifest.xml"))).contains(
+                    "<manifest version=\"2\"", "taskId=\"" + task.taskId + "\"", "taskRecordId=\"" + task.taskRecordId + "\"",
+                    "direction=\"PUSH\"", "productCount=\"2\"", "<directory path=\"p1/empty\"/>",
+                    "path=\"p1/nested/a.bin\" size=\"13\"", "sha256=\"" + sha256("first payload") + "\"", "productId=\"p1\"");
             assertThat(db.queryForObject("SELECT count(*) FROM transfer_file WHERE task_id=? AND verified", Integer.class, task.taskRecordId)).isEqualTo(2);
             assertThat(push.process(task).status).isEqualTo("SUCCEEDED");
         }
@@ -137,7 +152,7 @@ class PushIT {
         Path product = SOURCE.resolve("changed"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "original");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "changed"));
@@ -145,7 +160,7 @@ class PushIT {
             Files.writeString(product.resolve("a.bin"), "replaced");
             task.phase = "PRECHECK_ACKED";
             assertThatThrownBy(() -> push.process(task)).isInstanceOf(PushProcessor.SourceChanged.class);
-            assertThat(Files.exists(remoteRoot.resolve("deliver/weather/" + task.taskRecordId + "/_READY"))).isFalse();
+            assertThat(remoteRoot.resolve("deliver/weather/" + task.taskRecordId).resolve(task.taskId + ".ok")).doesNotExist();
         }
     }
 
@@ -156,7 +171,7 @@ class PushIT {
         Path other = SOURCE.resolve("corrupt-other"); Files.createDirectories(other);
         Files.writeString(other.resolve("b.bin"), "original");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "corrupt"),
@@ -167,7 +182,7 @@ class PushIT {
             Files.writeString(delivered.resolve("p2/b.bin"), "replaced");
             task.phase = "PRECHECK_ACKED";
             assertThatThrownBy(() -> push.process(task)).isInstanceOf(java.io.IOException.class).hasMessage("TARGET_HASH_MISMATCH");
-            assertThat(Files.exists(delivered.resolve("_READY"))).isFalse();
+            assertThat(delivered.resolve(task.taskId + ".ok")).doesNotExist();
         }
     }
 
@@ -175,7 +190,7 @@ class PushIT {
         Path product = SOURCE.resolve("extra"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "extra"));
@@ -185,7 +200,7 @@ class PushIT {
             Files.writeString(delivered.resolve("intruder.bin"), "unexpected");
             task.phase = "PRECHECK_ACKED";
             assertThatThrownBy(() -> push.process(task)).isInstanceOf(java.io.IOException.class).hasMessage("EXTRA_TARGET_FILE");
-            assertThat(Files.exists(delivered.resolve("_READY"))).isFalse();
+            assertThat(delivered.resolve(task.taskId + ".ok")).doesNotExist();
         }
     }
 
@@ -193,7 +208,7 @@ class PushIT {
         Path product = SOURCE.resolve("writeonly"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.WRITE_ONLY)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.SFTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.SFTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "writeonly"));
@@ -206,7 +221,7 @@ class PushIT {
         Path product = SOURCE.resolve("snapshot"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "snapshot payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "snapshot"));
@@ -214,9 +229,9 @@ class PushIT {
             endpoints.toggle(endpointId, 1);
             task.phase = "PRECHECK_ACKED";
             assertThat(push.process(task).status).isEqualTo("SUCCEEDED");
-            transferSettings.getCallers().get("push").getEndpointIds().add(endpointId);
+            configureWeather(endpointId);
             String request = "{\"taskId\":\"new-after-disable\",\"direction\":\"PUSH\",\"endpointId\":\"" + endpointId
-                    + "\",\"sourceRoot\":\"source\",\"targetPath\":\"deliver\","
+                    + "\",\"targetPath\":\"deliver\","
                     + "\"products\":[{\"productId\":\"p1\",\"productPath\":\"snapshot\"}]}";
             assertThatThrownBy(() -> tasks.accept("push", tasks.parseJson(request), request, "JSON"))
                     .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
@@ -228,7 +243,7 @@ class PushIT {
         Path product = SOURCE.resolve("lost-reply"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "fixed content");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "lost-reply"));
@@ -241,7 +256,8 @@ class PushIT {
                         new Class<?>[] {RemoteFileClient.class}, (proxy, method, arguments) -> {
                             try {
                                 Object value = method.invoke(real, arguments);
-                                if (method.getName().equals("rename") && ((String) arguments[1]).endsWith("/_READY")) {
+                                if (method.getName().equals("rename") && ((String) arguments[1]).endsWith("/" + task.taskId + ".ok")) {
+                                    assertThat(remoteRoot.resolve("deliver/weather/" + task.taskRecordId + "/_manifest.xml")).isRegularFile();
                                     real.close();
                                     throw new java.io.IOException("LOST_READY_REPLY");
                                 }
@@ -252,7 +268,7 @@ class PushIT {
             PushProcessor interrupted = new PushProcessor(store, json, revisions, transferSettings, faulty);
             assertThatThrownBy(() -> interrupted.process(task)).isInstanceOf(java.io.IOException.class);
             Path delivered = remoteRoot.resolve("deliver/weather/" + task.taskRecordId);
-            assertThat(Files.readString(delivered.resolve("_READY"))).contains("taskId=" + task.taskRecordId);
+            assertThat(delivered.resolve(task.taskId + ".ok")).isEmptyFile();
             var modified = Files.getLastModifiedTime(delivered.resolve("p1/a.bin"));
             assertThat(push.process(task).status).isEqualTo("SUCCEEDED");
             assertThat(Files.getLastModifiedTime(delivered.resolve("p1/a.bin"))).isEqualTo(modified);
@@ -264,7 +280,7 @@ class PushIT {
         Path product = SOURCE.resolve("interrupted"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "long enough to break midstream");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", "interrupted"));
@@ -301,7 +317,7 @@ class PushIT {
             assertThat(visible.uploadedBytes).isEqualTo(visible.totalBytes);
             assertThat(visible.uploadTrafficBytes).isGreaterThan(visible.totalBytes);
             assertThat(visible.retransmittedBytes).isEqualTo(4);
-            assertThat(Files.exists(delivered.resolve("_READY"))).isTrue();
+            assertThat(delivered.resolve(task.taskId + ".ok")).isEmptyFile();
         }
     }
 
@@ -309,41 +325,59 @@ class PushIT {
         var form = new EndpointForm();
         form.name = "测试推送连接"; form.host = "127.0.0.1"; form.username = "tester";
         form.password = "fixture-only"; form.isolatedFtpRoot = true;
-        form.readRoot = "/in"; form.writeRoot = "/out"; form.probeDirectory = "probe"; form.localSourceRef = "source";
+        form.readRoot = "/in"; form.writeRoot = "/out"; form.probeDirectory = "probe";
         String destination = endpoints.save(null, form);
-        endpoints.save(null, form);
+        String unauthorized = endpoints.save(null, form);
         form.enabled = false;
         String disabled = endpoints.save(null, form);
-        form.enabled = true; form.localSourceRef = null;
+        form.enabled = true;
         String routeOnly = endpoints.save(null, form);
-        form.localSourceRef = "source"; form.probeDirectory = null;
+        form.probeDirectory = null;
         String noProbe = endpoints.save(null, form);
         form.writeRoot = null;
         String readOnly = endpoints.save(null, form);
 
-        var caller = transferSettings.getCallers().get("push");
         var allowed = Set.of(destination, disabled, routeOnly, noProbe, readOnly);
-        var previousEndpointIds = caller.getEndpointIds();
-        caller.setEndpointIds(allowed);
-        var route = new TransferSettings.Route();
-        route.setEndpointId(routeOnly); route.setSourceRoot("source"); route.setTargetRoot("deliver");
-        caller.getRoutes().put("choices-test", route);
+        var previousEndpointIds = transferCallers.all().get("push").getEndpointIds();
+        db.update("UPDATE transfer_caller SET endpoint_ids=? WHERE id='push'", (Object) allowed.toArray(new String[0]));
+        db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES ('choices-test',?,?,?,true)",
+                routeOnly, SOURCE.toString(), "/deliver");
         try {
+            db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES "
+                    + "('choices-unlisted-caller',?,?,?,true),('choices-disabled-endpoint',?,?,?,true)",
+                    unauthorized, SOURCE.toString(), "/deliver", disabled, SOURCE.toString(), "/deliver");
             var result = mvc.perform(get("/api/transfers/push-endpoints")).andExpect(status().isOk()).andReturn();
             var options = json.readTree(result.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
-            assertThat(options).isEqualTo(json.valueToTree(Map.of("endpoints", List.of(Map.of(
-                    "endpointId", destination, "name", "测试推送连接", "protocol", "FTP", "sourceRoot", "source")))));
+            assertThat(options.path("endpoints")).isEmpty();
             mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "choices-test").header("X-Caller-Id", "push"))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints.length()").value(1))
                     .andExpect(jsonPath("$.endpoints[0].endpointId").value(routeOnly));
-            route.setEnabled(false);
+            mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "choices-unlisted-caller"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints.length()").value(1))
+                    .andExpect(jsonPath("$.endpoints[0].endpointId").value(unauthorized));
+            var types = get("/api/transfers/push-product-types");
+            var choice = "$.productTypes[?(@.sourceCode == 'choices-test')]";
+            mvc.perform(types).andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(jsonPath("$.callerId").value("push"))
+                    .andExpect(jsonPath(choice + ".endpointId").value(routeOnly))
+                    .andExpect(jsonPath(choice + ".endpointName").value("测试推送连接"))
+                    .andExpect(jsonPath(choice + ".protocol").value("FTP"))
+                    .andExpect(jsonPath(choice + ".targetPath").value("/deliver"))
+                    .andExpect(jsonPath(choice + ".routeVersion").value("web-1"))
+                    .andExpect(jsonPath(choice + ".sourceRoot").isEmpty())
+                    .andExpect(jsonPath("$.productTypes[?(@.sourceCode == 'choices-unlisted-caller')].endpointId").value(unauthorized))
+                    .andExpect(jsonPath("$.productTypes[?(@.sourceCode == 'choices-disabled-endpoint')]").isEmpty());
+            db.update("UPDATE push_route SET enabled=false WHERE route_type='choices-test'");
             mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "choices-test"))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints").isEmpty());
+            mvc.perform(types).andExpect(status().isOk()).andExpect(jsonPath(choice).isEmpty());
+            mvc.perform(get("/api/transfers/push-product-types").header("X-Caller-Id", "unknown"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_NOT_CONFIGURED"));
             mvc.perform(get("/api/transfers/push-endpoints").header("X-Caller-Id", "unknown"))
                     .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_NOT_CONFIGURED"));
         } finally {
-            caller.setEndpointIds(previousEndpointIds);
-            caller.getRoutes().remove("choices-test");
+            db.update("UPDATE transfer_caller SET endpoint_ids=? WHERE id='push'", (Object) previousEndpointIds.toArray(new String[0]));
+            db.update("DELETE FROM push_route WHERE route_type IN ('choices-test','choices-unlisted-caller','choices-disabled-endpoint')");
         }
     }
 
@@ -351,11 +385,11 @@ class PushIT {
         Path product = SOURCE.resolve("workflow"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "workflow payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
-            transferSettings.getCallers().get("push").getEndpointIds().add(endpointId);
+            configureWeather(endpointId);
             String request = "{\"taskId\":\"workflow\",\"direction\":\"PUSH\",\"endpointId\":\"" + endpointId
-                    + "\",\"sourceCode\":\"weather\",\"sourceRoot\":\"source\",\"targetPath\":\"deliver\",\"fileCount\":1,"
+                    + "\",\"sourceCode\":\"weather\",\"targetPath\":\"deliver\",\"fileCount\":1,"
                     + "\"products\":[{\"productId\":\"p1\",\"productPath\":\"workflow\"}]}";
             refusePrecheckAck.set(true);
             refuseCompleteAck.set(true);
@@ -395,7 +429,7 @@ class PushIT {
         } finally { refusePrecheckAck.set(false); refuseCompleteAck.set(false); }
     }
 
-    @Test void schedulerXmlPublishesRepeatedProductOnceAndCompletesEveryOriginalEntry() throws Exception {
+    @Test void schedulerXmlPublishesRepeatedProductOnceAndCompletesEveryOriginalEntry(@TempDir Path nextSource) throws Exception {
         String productId = "e52ffd79-7c58-48c8-a6f5-a9334c0261de";
         Path source = Files.createDirectories(SOURCE.resolve("xml-product"));
         Files.writeString(source.resolve("data.bin"), "scheduler data");
@@ -405,20 +439,19 @@ class PushIT {
             form.writeRoot = null; form.probeDirectory = null;
             String endpoint = endpoints.save(null, form);
             Files.createDirectories(remoteRoot.resolve("deliver"));
-            TransferSettings.Caller caller = transferSettings.getCallers().get("push");
+            var caller = transferCallers.all().get("push");
             String originalFeedback = caller.getXmlFeedbackUrl(), originalCompletion = caller.getXmlCompletionUrl();
-            caller.setXmlFeedbackUrl(java.net.URI.create(originalFeedback).resolve("/old-feedback?signature=callback-fixture").toString());
-            caller.setXmlCompletionUrl(java.net.URI.create(originalCompletion).resolve("/old-completion").toString());
-            TransferSettings.Route route = new TransferSettings.Route();
-            route.setEndpointId(legacyEndpoint); route.setSourceRoot("source"); route.setTargetRoot("legacy-deliver");
-            caller.getEndpointIds().add(legacyEndpoint);
-            caller.getEndpointIds().add(endpoint);
-            caller.getRoutes().put("P6D-01", route);
+            String legacyCompletion = java.net.URI.create(originalCompletion).resolve("/old-completion").toString();
+            db.update("UPDATE transfer_caller SET xml_feedback_url=?,xml_completion_url=?,endpoint_ids=endpoint_ids || ARRAY[?,?]::varchar[] WHERE id='push'",
+                    java.net.URI.create(originalFeedback).resolve("/old-feedback?signature=callback-fixture").toString(),
+                    legacyCompletion, legacyEndpoint, endpoint);
+            db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES ('P6D-01',?,?,?,true)",
+                    legacyEndpoint, SOURCE.toString(), "legacy-deliver");
             try {
                 String pushPage = mvc.perform(get("/config/routes")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
                 String displayedFeedback = java.net.URI.create(originalFeedback).resolve("/old-feedback").toString();
                 assertThat(pushPage).contains("回调地址", "JSON 接口推送回调", "目标连接", "/legacy-deliver",
-                        displayedFeedback, caller.getXmlCompletionUrl(), caller.getNotificationUrl(), "class=\"cell-inline-sub num\"")
+                        displayedFeedback, legacyCompletion, caller.getNotificationUrl(), "class=\"cell-inline-sub num\"")
                         .doesNotContain("写入探测目录", "callback-fixture");
                 var callbackPage = mvc.perform(get("/config/push/callbacks/edit").param("caller", "push"))
                         .andExpect(status().isOk())
@@ -440,8 +473,8 @@ class PushIT {
                 var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
                 mvc.perform(post("/config/push/routes").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
                         .param("caller", "push").param("type", "P6D-01").param("endpointId", endpoint)
-                        .param("sourceRoot", "source").param("targetRoot", "/deliver").param("enabled", "true")
-                        .param("editing", "true").param("editVersion", "0")).andExpect(redirectedUrl("/config/routes#push-config"));
+                        .param("sourceRoot", SOURCE.toString()).param("targetRoot", "/deliver").param("enabled", "true")
+                        .param("editing", "true").param("editVersion", "1")).andExpect(redirectedUrl("/config/routes#push-config"));
                 mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "P6D-01"))
                         .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints[0].endpointId").value(endpoint));
                 String entry = "<product><productId>" + productId + "</productId>"
@@ -454,13 +487,13 @@ class PushIT {
                 await(() -> "COMPLETE".equals(tasks.get("push", id).phase));
                 Task finished = tasks.get("push", id);
                 assertThat(finished.executionStatus).isEqualTo("SUCCEEDED");
-                assertThat(finished.routeVersion).isEqualTo("web-1");
+                assertThat(finished.routeVersion).isEqualTo("web-2");
                 assertThat(finished.endpointId).isEqualTo(endpoint);
                 assertThat(finished.totalFiles).isEqualTo(1);
                 assertThat(finished.products).hasSize(2);
                 Path delivery = remoteRoot.resolve("deliver/P6D-01/" + id);
                 assertThat(Files.readString(delivery.resolve(productId + "/data.bin"))).isEqualTo("scheduler data");
-                assertThat(Files.isRegularFile(delivery.resolve("_READY"))).isTrue();
+                assertThat(delivery.resolve("scheduler-push.ok")).isEmptyFile();
                 try (var entries = Files.list(remoteRoot.resolve("deliver"))) {
                     assertThat(entries.anyMatch(p -> p.getFileName().toString().startsWith(".sharing-probe-"))).isFalse();
                 }
@@ -468,8 +501,20 @@ class PushIT {
                 assertThat(completed).containsOnlyOnce("<ProductList>").doesNotContain("<fileCount>", "<createTime>");
                 assertThat(completed).contains("<productPath>deliver/P6D-01/" + id + "/" + productId);
                 assertThat(completed.split("<productId>" + productId + "</productId>", -1)).hasSize(3);
+                Files.writeString(Files.createDirectories(nextSource.resolve("xml-product")).resolve("data.bin"), "new rule source");
+                mvc.perform(post("/config/push/routes").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
+                        .param("caller", "push").param("type", "P6D-01").param("endpointId", endpoint)
+                        .param("sourceRoot", nextSource.toString()).param("targetRoot", "/deliver")
+                        .param("enabled", "true").param("editing", "true").param("editVersion", "2"))
+                        .andExpect(redirectedUrl("/config/routes#push-config"));
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml.replace("scheduler-push", "updated-source")))
+                        .andExpect(status().isAccepted());
+                String updated = db.queryForObject("SELECT id FROM transfer_task WHERE external_task_id='updated-source'", String.class);
+                await(() -> "COMPLETE".equals(tasks.get("push", updated).phase));
+                assertThat(remoteRoot.resolve("deliver/P6D-01/" + updated + "/" + productId + "/data.bin")).hasContent("new rule source");
+                assertThat(delivery.resolve(productId + "/data.bin")).hasContent("scheduler data");
                 mvc.perform(post("/config/push/routes/archive").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
-                        .param("caller", "push").param("type", "P6D-01").param("editVersion", "1"))
+                        .param("caller", "push").param("type", "P6D-01").param("editVersion", "3"))
                         .andExpect(redirectedUrl("/config/routes#push-config"));
                 mvc.perform(get("/api/transfers/push-endpoints").param("sourceCode", "P6D-01"))
                         .andExpect(status().isOk()).andExpect(jsonPath("$.endpoints").isEmpty());
@@ -478,15 +523,116 @@ class PushIT {
                 assertThat(tasks.get("push", id).executionStatus).isEqualTo("SUCCEEDED");
                 mvc.perform(post("/config/push/routes").session(session).param("_csrf", (String) session.getAttribute("endpointCsrf"))
                         .param("caller", "push").param("type", "P6D-01").param("endpointId", endpoint)
-                        .param("sourceRoot", "source").param("targetRoot", "/deliver").param("enabled", "true"))
+                        .param("sourceRoot", SOURCE.toString()).param("targetRoot", "/deliver").param("enabled", "true"))
                         .andExpect(redirectedUrl("/config/routes#push-config"));
             } finally {
-                db.update("DELETE FROM push_route WHERE caller_id='push' AND route_type='P6D-01'");
+                db.update("DELETE FROM push_route WHERE route_type='P6D-01'");
                 db.update("DELETE FROM push_callback WHERE caller_id='push'");
-                caller.setXmlFeedbackUrl(originalFeedback); caller.setXmlCompletionUrl(originalCompletion);
-                caller.getRoutes().remove("P6D-01");
-                caller.getEndpointIds().remove(legacyEndpoint);
-                caller.getEndpointIds().remove(endpoint);
+                db.update("UPDATE transfer_caller SET xml_feedback_url=?,xml_completion_url=?,endpoint_ids=? WHERE id='push'",
+                        originalFeedback, originalCompletion, caller.getEndpointIds().toArray(new String[0]));
+            }
+        }
+    }
+
+    @Test void pushRouteBrowsesAuthorizedSftpDirectories(@TempDir Path remoteRoot) throws Exception {
+        Files.createDirectories(remoteRoot.resolve("delivery/遥感/archive"));
+        Files.writeString(remoteRoot.resolve("delivery/file.bin"), "data");
+        try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.NORMAL)) {
+            EndpointForm form = server.form(EndpointRevision.Protocol.SFTP);
+            form.writeRoot = "/delivery";
+            form.probeDirectory = null;
+            String endpoint = endpoints.save(null, form);
+            var authorized = transferCallers.all().get("push").getEndpointIds().toArray(new String[0]);
+            db.update("UPDATE transfer_caller SET endpoint_ids=endpoint_ids || ARRAY[?]::varchar[] WHERE id='push'", endpoint);
+            try {
+                var page = mvc.perform(get("/config/push/routes/new")).andExpect(status().isOk()).andReturn();
+                assertThat(page.getResponse().getContentAsString()).contains("任务来源系统", "浏览远程目录",
+                        "data-url=\"/config/push/routes/directories\"");
+                var session = (org.springframework.mock.web.MockHttpSession) page.getRequest().getSession(false);
+                String csrf = (String) session.getAttribute("endpointCsrf");
+                String url = "/config/push/routes/directories";
+                mvc.perform(post(url).session(session).param("_csrf", csrf).param("endpointId", endpoint)
+                        .param("caller", "unknown")).andExpect(status().isForbidden());
+                mvc.perform(post(url).session(session).param("_csrf", csrf).param("endpointId", endpoint)
+                        .param("caller", "push")).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.path").value("/delivery"))
+                        .andExpect(jsonPath("$.parent").value(org.hamcrest.Matchers.nullValue()))
+                        .andExpect(jsonPath("$.directories", org.hamcrest.Matchers.contains("遥感")));
+                mvc.perform(post(url).session(session).param("_csrf", csrf).param("endpointId", endpoint)
+                        .param("caller", "push").param("path", "/delivery/遥感")).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.parent").value("/delivery"))
+                        .andExpect(jsonPath("$.directories", org.hamcrest.Matchers.contains("archive")));
+                mvc.perform(post(url).session(session).param("_csrf", csrf).param("endpointId", endpoint)
+                        .param("caller", "push").param("path", "/")).andExpect(status().isBadRequest());
+            } finally {
+                db.update("UPDATE transfer_caller SET endpoint_ids=? WHERE id='push'", (Object) authorized);
+            }
+        }
+    }
+
+    @Test void listedRepositoryFilesCanBeSelectedAndPublishedWithoutTheirSiblings(@TempDir Path source) throws Exception {
+        String type = "selection-test";
+        String productId = "e52ffd79-7c58-48c8-a6f5-a9334c0261de";
+        Files.writeString(Files.createDirectories(source.resolve("a/deep")).resolve("selected.bin"), "first");
+        Files.writeString(Files.createDirectory(source.resolve("b")).resolve("second.bin"), "second");
+        Files.writeString(source.resolve("top.bin"), "third");
+        Files.createFile(source.resolve("a/deep/ignored.tmp"));
+        Files.createDirectory(source.resolve("a/empty"));
+        Files.writeString(source.resolve("b/中文.bin"), "browse only");
+        try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
+            form.writeRoot = null; form.probeDirectory = null;
+            String endpoint = endpoints.save(null, form);
+            Files.createDirectories(remoteRoot.resolve("deliver"));
+            var caller = transferCallers.all().get("push");
+            db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES (?,?,?,?,true)",
+                    type, endpoint, source.toString(), "/deliver");
+            try {
+                var browse = get("/api/transfers/push-source-tree").param("sourceCode", type).header("X-Caller-Id", "push");
+                var response = mvc.perform(browse).andExpect(status().isOk())
+                        .andExpect(header().string("Cache-Control", "no-store"))
+                        .andExpect(jsonPath("$.entries[?(@.path == 'b/中文.bin')].type").value("FILE"))
+                        .andExpect(jsonPath("$.entries[?(@.path == 'a/empty')].type").value("DIRECTORY"))
+                        .andReturn().getResponse();
+                String version = json.readTree(response.getContentAsByteArray()).path("routeVersion").asText();
+                String xml = "<root><taskId>selected-files</taskId><type>" + type + "</type><fileCount>1</fileCount>"
+                        + "<createTime>2020-05-17 16:52:32</createTime><routeVersion>" + version + "</routeVersion>"
+                        + "<productList><product><productId>" + productId + "</productId><productName>Files</productName>"
+                        + "<productPath>.</productPath><fileList><file>b/second.bin</file><file>top.bin</file>"
+                        + "<file>a/deep/selected.bin</file></fileList></product></productList></root>";
+                String location = mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml))
+                        .andExpect(status().isAccepted()).andReturn().getResponse().getHeader("Location");
+                String id = location.substring(location.lastIndexOf('/') + 1);
+                await(() -> {
+                    worker.poll(); notifications.poll();
+                    return "COMPLETE".equals(tasks.get("push", id).phase);
+                });
+                assertThat(tasks.get("push", id).executionStatus).isEqualTo("SUCCEEDED");
+                assertThat(tasks.get("push", id).totalFiles).isEqualTo(3);
+                Path delivery = remoteRoot.resolve("deliver/" + type + "/" + id);
+                assertThat(delivery.resolve(productId + "/a/deep/selected.bin")).hasContent("first");
+                assertThat(delivery.resolve(productId + "/b/second.bin")).hasContent("second");
+                assertThat(delivery.resolve(productId + "/top.bin")).hasContent("third");
+                assertThat(delivery.resolve(productId + "/a/deep/ignored.tmp")).doesNotExist();
+                assertThat(delivery.resolve(productId + "/a/empty")).doesNotExist();
+                assertThat(delivery.resolve(productId + "/b/中文.bin")).doesNotExist();
+                assertThat(Files.readString(delivery.resolve("_manifest.xml"))).contains("path=\"" + productId + "/a/deep/selected.bin\"",
+                        "path=\"" + productId + "/b/second.bin\"", "path=\"" + productId + "/top.bin\"")
+                        .doesNotContain("ignored.tmp", "a/empty", "中文.bin");
+                assertThat(delivery.resolve("selected-files.ok")).isEmptyFile();
+                assertThat(db.queryForObject("SELECT payload FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", String.class, id))
+                        .containsOnlyOnce("<productId>").contains("<productPath>deliver/" + type + "/" + id + "/" + productId + "</productPath>");
+
+                db.update("UPDATE push_route SET edit_version=edit_version+1 WHERE route_type=?", type);
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml))
+                        .andExpect(status().isOk()).andExpect(header().string("Location", location));
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml.replace("top.bin", "different.bin")))
+                        .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("TASK_ID_CONFLICT"));
+                mvc.perform(post("/api/transfers/tasks").contentType("application/xml").content(xml.replace("selected-files", "new-selection")))
+                        .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("ROUTE_VERSION_CHANGED"));
+            } finally {
+                db.update("DELETE FROM push_route WHERE route_type=?", type);
+                db.update("UPDATE transfer_caller SET endpoint_ids=? WHERE id='push'", (Object) caller.getEndpointIds().toArray(new String[0]));
             }
         }
     }
@@ -495,11 +641,11 @@ class PushIT {
         Path product = SOURCE.resolve("rejected"); Files.createDirectories(product);
         Files.writeString(product.resolve("a.bin"), "payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.WRITE_ONLY)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.SFTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.SFTP);
             String endpointId = endpoints.save(null, form);
-            transferSettings.getCallers().get("push").getEndpointIds().add(endpointId);
+            configureWeather(endpointId);
             String request = "{\"taskId\":\"rejected\",\"direction\":\"PUSH\",\"endpointId\":\"" + endpointId
-                    + "\",\"sourceCode\":\"weather\",\"sourceRoot\":\"source\",\"targetPath\":\"deliver\","
+                    + "\",\"sourceCode\":\"weather\",\"targetPath\":\"deliver\","
                     + "\"products\":[{\"productId\":\"p1\",\"productPath\":\"rejected\"}]}";
             var accepted = tasks.accept("push", tasks.parseJson(request), request, "JSON");
             await(() -> {
@@ -509,14 +655,56 @@ class PushIT {
             assertThat(db.queryForObject("SELECT count(*) FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", Integer.class, accepted.taskRecordId)).isEqualTo(1);
             assertThat(db.queryForObject("SELECT count(*) FROM transfer_notification WHERE task_id=? AND stage='COMPLETE'", Integer.class, accepted.taskRecordId)).isZero();
             assertThat(Files.exists(remoteRoot.resolve("deliver/weather/" + accepted.taskRecordId))).isFalse();
+
+            String xml = weatherXml("xml-invalid-precheck", "rejected");
+            String id = tasks.accept("push", tasks.parseXml(xml), xml, "XML").taskRecordId;
+            await(() -> db.queryForObject("SELECT count(*) FROM transfer_notification WHERE task_id=? AND status='ACKED'", Integer.class, id) == 1);
+            assertThat(tasks.get("push", id).executionStatus).isEqualTo("FAILED");
+            assertThat(db.queryForList("SELECT payload FROM transfer_notification WHERE task_id=?", String.class, id))
+                    .singleElement().asString().contains("<result>1</result>", "<rejectrason>").doesNotContain("<rejectrason></rejectrason>");
+            assertThat(remoteRoot.resolve("deliver/weather").resolve(id)).doesNotExist();
+            mvc.perform(get("/tasks/" + id)).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString("预检失败")));
         }
+    }
+
+    @Test void centerXmlPushPublishesWhilePrecheckHttpResponseIsStillPending() throws Exception {
+        Path product = Files.createDirectories(SOURCE.resolve(SLOW_XML_PUSH));
+        Files.writeString(product.resolve("sample.bin"), "payload");
+        slowAskReceived = new CountDownLatch(1);
+        releaseSlowAsk = new CountDownLatch(1);
+        try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
+            String endpoint = endpoints.save(null, server.form(EndpointRevision.Protocol.FTP));
+            configureWeather(endpoint);
+            String xml = weatherXml(SLOW_XML_PUSH, SLOW_XML_PUSH);
+            String id = tasks.accept("push", tasks.parseXml(xml), xml, "XML").taskRecordId;
+            try {
+                assertThat(slowAskReceived.await(15, TimeUnit.SECONDS)).isTrue();
+                await(() -> "SUCCEEDED".equals(tasks.get("push", id).executionStatus));
+                assertThat(db.queryForObject("SELECT status FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", String.class, id))
+                        .isEqualTo("SENDING");
+                assertThat(tasks.get("push", id).phase).isEqualTo("COMPLETE");
+                assertThat(remoteRoot.resolve("deliver/weather").resolve(id).resolve(SLOW_XML_PUSH + ".ok")).isEmptyFile();
+            } finally { releaseSlowAsk.countDown(); }
+            await(() -> db.queryForObject("SELECT count(*) FROM transfer_notification WHERE task_id=? AND last_error='HTTP 503'",
+                    Integer.class, id) == 2);
+            assertThat(tasks.get("push", id).executionStatus).isEqualTo("SUCCEEDED");
+            assertThat(tasks.get("push", id).phase).isEqualTo("COMPLETE");
+        }
+    }
+
+    private static String weatherXml(String taskId, String productPath) {
+        return "<root><taskId>" + taskId + "</taskId><type>weather</type><fileCount>1</fileCount>"
+                + "<createTime>2020-05-17 16:52:32</createTime><productList><product><productId>"
+                + UUID.randomUUID() + "</productId><productName>Files</productName><productPath>" + productPath
+                + "</productPath></product></productList></root>";
     }
 
     @Test void frozenFilesAndTaskSnapshotRollBackTogetherOnDatabaseFailure() throws Exception {
         String name = "freeze-rollback-" + UUID.randomUUID(); Files.createDirectories(SOURCE.resolve(name + "/nested"));
         Files.writeString(SOURCE.resolve(name + "/nested/a.bin"), "payload");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", name));
@@ -537,7 +725,7 @@ class PushIT {
         Path isolated = Files.createDirectory(SOURCE.resolve("published-" + UUID.randomUUID()));
         Path product = Files.createDirectory(isolated.resolve("product")); Files.writeString(product.resolve("a.bin"), "fixed");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             TransferTaskRecord record = taskRecords.findById(task.taskRecordId).orElseThrow();
@@ -555,7 +743,7 @@ class PushIT {
         Files.createDirectories(SOURCE.resolve(sourceName));
         Files.write(SOURCE.resolve(sourceName + "/large.bin"), new byte[10 * 1024 * 1024]);
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", sourceName));
@@ -614,7 +802,7 @@ class PushIT {
         Files.createDirectories(SOURCE.resolve(sourceName));
         Files.writeString(SOURCE.resolve(sourceName + "/a.bin"), "read-only recheck");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", sourceName));
@@ -624,7 +812,7 @@ class PushIT {
             var record = taskRecords.findById(task.taskRecordId).orElseThrow();
             record.readOnlyRecheck = true;
             taskRecords.saveAndFlush(record);
-            Path ready = remoteRoot.resolve("deliver/weather/" + task.taskRecordId + "/_READY");
+            Path ready = remoteRoot.resolve("deliver/weather/" + task.taskRecordId).resolve(task.taskId + ".ok");
             Path held = remoteRoot.resolve("held-marker");
             Files.move(ready, held);
             RemoteFileClientFactory readOnly = mock(RemoteFileClientFactory.class);
@@ -643,6 +831,20 @@ class PushIT {
             assertThat(ready).doesNotExist();
             Files.move(held, ready);
             assertThat(recheck.process(task).status).isEqualTo("SUCCEEDED");
+            Path manifest = ready.resolveSibling("_manifest.xml");
+            Files.writeString(manifest, "corrupted");
+            assertThatThrownBy(() -> recheck.process(task)).isInstanceOf(java.io.IOException.class)
+                    .hasMessage("TARGET_SIZE_MISMATCH");
+            Files.delete(ready);
+            String oldManifest = "<manifest version=\"1\" taskId=\"" + task.taskRecordId + "\" productCount=\"1\">"
+                    + "<file productId=\"p1\" path=\"a.bin\" size=\"17\" sha256=\"" + sha256("read-only recheck") + "\"/></manifest>";
+            String oldDigest = sha256(oldManifest);
+            db.update("UPDATE transfer_task SET push_manifest=?,push_manifest_sha256=? WHERE id=?",
+                    oldManifest, oldDigest, task.taskRecordId);
+            Files.writeString(manifest, oldManifest);
+            Files.writeString(ready.resolveSibling("_READY"), "taskId=" + task.taskRecordId + "\nmanifestSha256=" + oldDigest + "\nproductCount=1\n");
+            assertThat(recheck.process(task).status).isEqualTo("SUCCEEDED");
+            assertThat(ready).doesNotExist();
         }
     }
 
@@ -655,7 +857,7 @@ class PushIT {
         Files.createDirectories(SOURCE.resolve(sourceName));
         Files.writeString(SOURCE.resolve(sourceName + "/a.bin"), "fixed content");
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", sourceName));
@@ -706,7 +908,7 @@ class PushIT {
         var serverMode = mode.equals("special-type") ? ProtocolServers.Mode.LINK_ATTRIBUTES
                 : mode.equals("list-all-unavailable") ? ProtocolServers.Mode.DENY_TARGET_LIST_ALL : ProtocolServers.Mode.NORMAL;
         try (ProtocolServers server = new ProtocolServers(remoteRoot, protocol, serverMode)) {
-            EndpointForm form = server.form(protocol); form.localSourceRef = "source";
+            EndpointForm form = server.form(protocol);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", name));
@@ -741,7 +943,7 @@ class PushIT {
                     "same-size-target", "TARGET_HASH_MISMATCH").get(mode);
             assertThatThrownBy(() -> push.process(task)).isInstanceOf(java.io.IOException.class).hasMessage(expected);
             assertThat(Files.readString(temporary)).isEqualTo(contents);
-            assertThat(Files.exists(delivered.resolve("_READY"))).isFalse();
+            assertThat(delivered.resolve(task.taskId + ".ok")).doesNotExist();
         }
     }
 
@@ -761,7 +963,7 @@ class PushIT {
         }
         assertThat(localeOrder).isNotEqualTo(cOrder);
         try (ProtocolServers server = new ProtocolServers(remoteRoot, EndpointRevision.Protocol.FTP, ProtocolServers.Mode.NORMAL)) {
-            EndpointForm form = server.form(EndpointRevision.Protocol.FTP); form.localSourceRef = "source";
+            EndpointForm form = server.form(EndpointRevision.Protocol.FTP);
             String endpointId = endpoints.save(null, form);
             Task task = task(endpointId, revisions.findByEndpointIdAndRevision(endpointId, 1).orElseThrow().id);
             task.products = List.of(Map.of("product_id", "p1", "product_path", name));
@@ -787,6 +989,17 @@ class PushIT {
             Thread.sleep(50);
         }
         throw new AssertionError("Timed out waiting for push state");
+    }
+
+    private void configureWeather(String endpointId) {
+        db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES ('weather',?,?,?,true) "
+                + "ON CONFLICT (route_type) DO UPDATE SET endpoint_id=excluded.endpoint_id", endpointId, SOURCE.toString(), "deliver");
+    }
+
+    private static String sha256(String value) throws Exception {
+        var bytes = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return String.format("%064x", new java.math.BigInteger(1, bytes));
     }
 
     private Task task(String endpointId, String revisionId) throws Exception {

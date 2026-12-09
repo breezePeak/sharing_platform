@@ -7,6 +7,7 @@
   <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
   <script defer th:src="@{/js/console.js}"></script>
+  <script defer th:src="@{/js/task-refresh.js}"></script>
 </head>
 <body>
 <div class="app-shell">
@@ -101,6 +102,13 @@
             <span th:if="${stats.failedTasks > 0}" style="color: var(--danger-fg);">· 失败 <strong th:text="${stats.failedTasks}">0</strong></span>
           </div>
         </div>
+      </section>
+
+      <section class="service-activity" aria-label="实时任务与文件"
+               th:attr="data-status-url=@{/services/activity(taskPage=${taskPage},discoveryPage=${discoveryPage})},data-refresh-ms=${refresh}"
+               data-status-selector="[data-live-activity]">
+        <div class="alert alert-warning" data-refresh-warning role="status" hidden>实时刷新暂时失败，正在重试。</div>
+        <div th:replace="~{service-activity :: lists}"></div>
       </section>
 
       <!-- 空状态 -->
@@ -231,9 +239,12 @@
                                 th:text="${listener.enabled ? '启用' : '停用'}"></span>
                           <span class="badge"
                                 th:classappend="${ui.tone(listener.run_status)}"
+                                th:title="${listener.error_type != null ? ui.listenerError(listener.error_type) + '（' + listener.error_type + '）' : null}"
                                 th:text="${ui.listenerRunStatus(listener.run_status)}"></span>
                         </div>
-                        <div class="cell-sub" th:if="${listener.error_type != null}" style="color: var(--danger-fg);" th:text="${listener.error_type}"></div>
+                        <div class="cell-sub" th:if="${listener.error_type != null}" style="color: var(--danger-fg); cursor: help;"
+                             th:title="${listener.error_type}"
+                             th:text="${ui.listenerError(listener.error_type)}"></div>
                       </td>
                       <td class="num">
                         <span th:if="${listener.started_at == null}" style="color: var(--text-muted);">-</span>

@@ -2,6 +2,7 @@ package com.siwei.protocol;
 
 import java.io.*;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
@@ -40,9 +41,14 @@ final class ExplicitFtpsClient extends FTPClient {
     }
 
     @Override protected void _connectAction_() throws IOException {
-        super._connectAction_();
-        if (sendCommand("AUTH", "TLS") != 234) throw new IOException("FTPS_AUTH_TLS_REJECTED");
-        _socket_ = encrypt(_socket_);
+        String timeout = "FTP_WELCOME_TIMEOUT";
+        try {
+            super._connectAction_();
+            timeout = "FTPS_AUTH_TLS_TIMEOUT";
+            if (sendCommand("AUTH", "TLS") != 234) throw new IOException("FTPS_AUTH_TLS_REJECTED");
+            timeout = "FTPS_TLS_HANDSHAKE_TIMEOUT";
+            _socket_ = encrypt(_socket_);
+        } catch (SocketTimeoutException error) { throw new StageTimeout(timeout, error); }
         _input_ = _socket_.getInputStream();
         _output_ = _socket_.getOutputStream();
         _controlInput_ = new BufferedReader(new InputStreamReader(_input_, getControlEncoding()));
@@ -52,6 +58,13 @@ final class ExplicitFtpsClient extends FTPClient {
     void protectDataChannel() throws IOException {
         if (sendCommand("PBSZ", "0") != 200 || sendCommand("PROT", "P") != 200)
             throw new IOException("FTPS_DATA_PROTECTION_REJECTED");
+    }
+
+    static final class StageTimeout extends SocketTimeoutException {
+        StageTimeout(String code, SocketTimeoutException cause) {
+            super(code);
+            initCause(cause);
+        }
     }
 
     @Override protected Socket _openDataConnection_(String command, String argument) throws IOException {

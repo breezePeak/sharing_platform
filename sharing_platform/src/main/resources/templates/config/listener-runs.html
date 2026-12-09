@@ -23,7 +23,8 @@
           <span class="breadcrumb-sep">/</span>
           <a th:if="${runs == null}" th:href="@{/config/listeners/{id}/runs(id=${listener.id})}" th:text="${listener.name}">监听</a>
           <span th:if="${runs == null}" class="breadcrumb-sep">/</span>
-          <span class="breadcrumb-current" th:text="${runs == null ? '扫描关联任务' : listener.name}">运行记录</span>
+          <span class="breadcrumb-current"
+                th:text="${discoveryRun != null ? '扫描发现的文件' : (runs == null ? '扫描关联任务' : listener.name)}">运行记录</span>
         </nav>
       </div>
       <div class="topbar-actions">
@@ -81,9 +82,12 @@
                     <span class="badge tone-neutral" th:text="${ui.trigger(run.trigger_type)}"></span>
                     <span class="badge badge-dot"
                           th:classappend="${ui.tone(run.status)}"
+                          th:title="${run.error_type != null ? ui.listenerError(run.error_type) + '（' + run.error_type + '）' : null}"
                           th:text="${ui.listenerRunStatus(run.status)}"></span>
                   </div>
-                  <div class="cell-sub mono" th:if="${run.error_type != null}" style="color: var(--danger-fg);" th:text="${run.error_type}"></div>
+                  <div class="cell-sub" th:if="${run.error_type != null}" style="color: var(--danger-fg); cursor: help;"
+                       th:title="${run.error_type}"
+                       th:text="${ui.listenerError(run.error_type)}"></div>
                   <div class="cell-sub" th:if="${run.coalesced_reason != null}" th:text="${ui.coalesced(run.coalesced_reason)}"></div>
                 </td>
                 <td>
@@ -94,11 +98,14 @@
                 <td class="num" style="font-size: 12.5px;"
                     th:text="|候选 ${run.candidate_count} · 等待 ${run.waiting_count} · 新版本 ${run.new_version_count} · 新建 ${run.created_count} · 复用 ${run.reused_count}|"></td>
                 <td class="col-right">
+                  <a class="btn btn-secondary btn-sm" th:if="${run.discovered_file_count > 0}"
+                     th:href="@{/config/listeners/{id}/runs/{run}/discoveries(id=${listener.id},run=${run.id},page=0)}"
+                     th:text="|查看新文件（${run.discovered_file_count}）|"></a>
                   <a class="btn btn-secondary btn-sm"
                      th:if="${run.created_task_count + run.reused_task_count > 0}"
-                     th:href="@{/config/listeners/{id}/runs/{run}/tasks(id=${listener.id},run=${run.id})}"
+                     th:href="@{/config/listeners/{id}/runs/{run}/tasks(id=${listener.id},run=${run.id},all=true)}"
                      th:text="|查看任务（新 ${run.created_task_count} / 复 ${run.reused_task_count}）|"></a>
-                  <span th:if="${run.created_task_count + run.reused_task_count == 0}" style="color: var(--text-muted);">-</span>
+                  <span th:if="${run.discovered_file_count == 0 && run.created_task_count + run.reused_task_count == 0}" style="color: var(--text-muted);">-</span>
                 </td>
               </tr>
             </tbody>
@@ -106,8 +113,41 @@
         </div>
       </section>
 
+      <section class="card" th:if="${discoveryRun != null}">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">本次扫描发现的文件</h2>
+            <span class="card-count" th:text="${discoveryRun.discovered_file_count}">0</span>
+          </div>
+          <time class="mono" th:text="${ui.time(discoveryRun.started_at)}"></time>
+        </div>
+        <div class="card-body" th:if="${#lists.isEmpty(discoveries)}"
+             th:text="${page == 0 && discoveryRun.discovered_file_count > 0 ? '这次历史扫描只记录了数量。' : '本页暂无新文件。'}"></div>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(discoveries)}">
+          <table class="data-table">
+            <thead><tr><th>文件名 / 相对路径</th><th>远端单元</th><th>拉取任务</th></tr></thead>
+            <tbody>
+              <tr th:each="file : ${discoveries}">
+                <td><code th:text="${file.relative_path}"></code></td>
+                <td><code th:text="${file.source_path}"></code></td>
+                <td>
+                  <a th:if="${file.task_id != null}" th:href="@{/tasks/{id}(id=${file.task_id})}">查看任务</a>
+                  <span th:if="${file.task_id == null}" th:text="${file.missing ? '源文件已移除' : '等待生成拉取任务'}"></span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card-body btn-group" th:if="${page > 0 || hasNext}">
+          <a class="btn btn-secondary btn-sm" th:if="${page > 0}"
+             th:href="@{/config/listeners/{id}/runs/{run}/discoveries(id=${listener.id},run=${discoveryRun.id},page=${page - 1})}">上一页</a>
+          <a class="btn btn-secondary btn-sm" th:if="${hasNext}"
+             th:href="@{/config/listeners/{id}/runs/{run}/discoveries(id=${listener.id},run=${discoveryRun.id},page=${page + 1})}">下一页</a>
+        </div>
+      </section>
+
       <!-- 关联任务表 -->
-      <section class="card">
+      <section class="card" th:if="${tasks != null}">
         <div class="card-header">
           <div class="card-title-group">
             <h2 class="card-title" th:text="${runs == null ? '本次扫描关联任务' : '引用本监听的 API 任务'}">关联任务</h2>

@@ -20,7 +20,7 @@ import org.apache.sshd.sftp.server.*;
 
 /** Real servers, loopback only, disposable credentials and files. No Docker/customer endpoints. */
 public final class ProtocolServers implements AutoCloseable {
-    public enum Mode { NORMAL, READ_ONLY, WRITE_ONLY, BROKEN_DATA, CLEANUP_FAIL, RENAME_FAIL, STALL_READ, SLOW_COMMANDS, LINK_ATTRIBUTES, DENY_SOURCE, DENY_TARGET_LIST_ALL }
+    public enum Mode { NORMAL, READ_ONLY, WRITE_ONLY, BROKEN_DATA, CLEANUP_FAIL, RENAME_FAIL, STALL_READ, SLOW_COMMANDS, LINK_ATTRIBUTES, DENY_SOURCE, DENY_TARGET_LIST_ALL, FILEZILLA_LIST }
     public static final String PASSWORD = "test-only-password";
     public final Path root;
     public final int port;
@@ -60,6 +60,14 @@ public final class ProtocolServers implements AutoCloseable {
             factory.setFtplets(new HashMap<>(Collections.singletonMap("faults", new DefaultFtplet() {
                 @Override public FtpletResult beforeCommand(FtpSession session, FtpRequest request) throws IOException, FtpException {
                     String command = request.getCommand();
+                    if (mode == Mode.FILEZILLA_LIST && command.equals("FEAT")) {
+                        session.write(new DefaultFtpReply(211, "Features:\n filezilla.wildcards 0\nEnd"));
+                        return FtpletResult.SKIP;
+                    }
+                    if (mode == Mode.FILEZILLA_LIST && command.equals("LIST") && request.getArgument().startsWith("-a ")) {
+                        session.write(new DefaultFtpReply(550, "Invalid file name or path"));
+                        return FtpletResult.SKIP;
+                    }
                     if (mode == Mode.DENY_TARGET_LIST_ALL && command.equals("LIST")
                             && request.getArgument().startsWith("-a /deliver/weather/")) {
                         session.write(new DefaultFtpReply(502, "test LIST -a unavailable"));

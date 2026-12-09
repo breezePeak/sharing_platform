@@ -101,8 +101,12 @@ public class TaskWorker {
                     String caller = taskRecords.findById(id).orElseThrow().callerId;
                     task = tasks.get(caller, id);
                 }
-                if (result == null) result = new TaskProcessor.Result("FAILED", "COMPLETE",
-                        error instanceof IOException ? "NETWORK_TEMP" : "CONFIG", safe(error));
+                if (result == null) {
+                    boolean schedulerPrecheck = task.xmlCompletionUrl != null && "ACCEPTED".equals(task.phase);
+                    String errorType = error instanceof IOException ? "NETWORK_TEMP" : "CONFIG";
+                    result = new TaskProcessor.Result("FAILED", schedulerPrecheck ? "PRECHECK" : "COMPLETE",
+                            schedulerPrecheck ? "PRECHECK_FAILED" : errorType, safe(error));
+                }
             } catch (Exception persistenceFailure) {
                 log.warn("task retry persistence failed id={} type={}", id, persistenceFailure.getClass().getSimpleName());
                 return; // Claim expires for recovery; no contradictory result is written.
@@ -134,14 +138,17 @@ public class TaskWorker {
             return;
         }
         tx.executeWithoutResult(status -> {
-            int updated = db.finishTask(task.taskRecordId, claim, result);
+            boolean schedulerXml = task.xmlCompletionUrl != null;
+            int updated = db.finishTask(task.taskRecordId, claim, result, schedulerXml);
             if (updated == 0 || result.status.equals("RECONCILING")) return;
-            String stage = result.status.equals("WAITING_FEEDBACK") || result.status.equals("REJECTED") ? "PRECHECK" : "COMPLETE";
+            boolean precheck = result.status.equals("WAITING_FEEDBACK") || result.status.equals("REJECTED")
+                    || (schedulerXml && "PRECHECK".equals(result.phase));
+            String stage = precheck ? "PRECHECK" : "COMPLETE";
             String recipient = taskRecords.findById(task.taskRecordId).orElseThrow().notificationUrl;
             String notificationId = UUID.randomUUID().toString();
             String protocol = task.entryType;
             String payload;
-            if (task.xmlCompletionUrl != null) {
+            if (schedulerXml) {
                 if (stage.equals("COMPLETE")) recipient = task.xmlCompletionUrl;
                 protocol = LegacyXml.SCHEDULER_PROTOCOL;
                 payload = LegacyXml.schedulerNotification(task, stage, result);

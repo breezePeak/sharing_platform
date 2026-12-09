@@ -58,7 +58,7 @@
               <span class="field-help" th:text="${notifyOrigin.isEmpty() ? '未登记回调主机' : '平台将 JSON 推送任务的预检和完成结果发送到此地址。'}"></span>
             </div>
           </div>
-          <p class="field-help">填写完整地址，协议、主机和端口沿用已登记地址。留空恢复部署配置。</p>
+          <p class="field-help">填写完整地址，协议、主机和端口沿用已登记地址。留空恢复数据库中的基础地址。</p>
         </div>
         <div class="form-actions-bar">
           <a class="btn btn-secondary" th:href="@{/config/routes#callbacks}">取消</a>

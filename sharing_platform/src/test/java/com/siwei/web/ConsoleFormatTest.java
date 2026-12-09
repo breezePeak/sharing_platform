@@ -31,7 +31,10 @@ class ConsoleFormatTest {
         assertThat(ui.probeMetric(true, "", "READ")).isEqualTo("通过");
         assertThat(ui.probeMetric(false, "READ: SFTP_STATUS_3", "READ")).isEqualTo("未通过");
         assertThat(ui.probeMetric(false, "READ: NOT_TESTED_SPECIFY_TEST_OBJECT", "READ")).isEqualTo("未检测");
-        assertThat(ui.time(Instant.parse("2026-11-23T05:10:09Z"))).isEqualTo("2026-11-23 05:10:09 UTC");
+        assertThat(ui.time(Instant.parse("2026-11-23T05:10:09Z"))).isEqualTo("2026-11-23 13:10:09 北京时间");
+        assertThat(ui.time(java.sql.Timestamp.from(Instant.parse("2026-11-30T16:00:00Z"))))
+                .isEqualTo("2026-12-01 00:00:00 北京时间");
+        assertThat(ui.time(null)).isEqualTo("-");
         assertThat(ui.duration(135)).isEqualTo("2 分 15 秒");
         assertThat(ui.join(List.of("alpha", "beta"))).isEqualTo("alpha, beta");
         assertThat(ui.navActive("/services", "services")).isTrue();
@@ -42,5 +45,17 @@ class ConsoleFormatTest {
             assertThat(ui.navActive(path, "routes")).isTrue();
         assertThat(ui.navActive("/config/endpoints", "routes")).isFalse();
         assertThat(ui.navActive("/tasks", "services")).isFalse();
+    }
+
+    @Test
+    void translatesListenerScanErrorsToReadableChinese() {
+        assertThat(ui.listenerError(null)).isNull();
+        assertThat(ui.listenerError("LISTENER_SCOPE_REVIEW_REQUIRED"))
+                .isEqualTo("来源规则或连接读取根已被修改，与监听保存的配置不一致，需人工确认后重新保存监听配置。");
+        assertThat(ui.listenerError("SCAN_IO")).isEqualTo("连接 FTP/SFTP 失败或网络中断，本轮扫描未完成。");
+        assertThat(ui.listenerError("SOURCE_MISSING")).isEqualTo("源路径在服务器上不存在，可能已被删除或改名。");
+        assertThat(ui.listenerError("HASH_SOURCE_REQUIRES_DIRECTORY")).isEqualTo("哈希校验需要监听目录，请将来源路径改为目录。");
+        assertThat(ui.listenerError("SCAN_SUPERSEDED")).isEqualTo("扫描进行中监听配置被修改，本轮作废，下一轮按新配置执行。");
+        assertThat(ui.listenerError("SOME_FUTURE_CODE")).isEqualTo("SOME_FUTURE_CODE");
     }
 }

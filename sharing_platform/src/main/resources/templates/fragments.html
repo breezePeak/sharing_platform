@@ -50,7 +50,7 @@
             <rect x="2" y="3" width="20" height="7" rx="1.8"/><rect x="2" y="14" width="20" height="7" rx="1.8"/>
             <line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/>
           </svg>
-          <span>连接管理</span>
+          <span>共享目录配置</span>
         </a>
         <a class="nav-link" th:href="@{/config/routes}"
            th:classappend="${ui != null && ui.navActive(currentPath, 'routes')} ? ' is-active'"
@@ -59,7 +59,7 @@
             <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/>
             <path d="M8.5 6H15.5M6 8.5V14a4 4 0 0 0 4 4h5.5"/>
           </svg>
-          <span>路由配置</span>
+          <span>共享规则配置</span>
         </a>
       </div>
     </nav>
@@ -71,7 +71,7 @@
   </aside>
   <section class="console-alerts" aria-label="平台消息" data-console-alerts
            th:if="${session.endpointCsrf != null}"
-           th:attr="data-scan-url=@{/services/scan-alerts},data-ftp-url=@{/services/ftp-health},data-csrf=${session.endpointCsrf}">
+           th:attr="data-scan-url=@{/services/scan-alerts},data-task-url=@{/tasks/{id}(id='SCAN_TASK_ID')},data-ftp-url=@{/services/ftp-health},data-csrf=${session.endpointCsrf}">
     <div class="alert alert-warning" data-ftp-alert role="status" hidden>
       <span data-ftp-message></span>
       <a th:href="@{/config/endpoints}">连接管理</a>
@@ -80,6 +80,7 @@
       <a data-scan-message></a>
       <a th:href="@{/config/routes#pull-config}">查看监听</a>
       <button type="button" class="btn btn-secondary" data-dismiss-scan>知道了</button>
+      <div class="btn-group" data-scan-tasks hidden></div>
     </div>
   </section>
 </th:block>
@@ -91,7 +92,35 @@
   </svg>
 </button>
 
+<svg th:fragment="fieldInfoIcon" width="16" height="16" viewBox="0 0 16 16" fill="none"
+     stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true">
+  <circle cx="8" cy="8" r="6.25"/>
+  <path d="M8 7.5v3.25"/>
+  <circle cx="8" cy="5.25" r=".75" fill="currentColor" stroke="none"/>
+</svg>
+
+<svg th:fragment="folderIcon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+     stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+</svg>
+
 <!-- 统一操作确认弹窗 -->
+<th:block th:fragment="pullManifestFields(validation)">
+  <div class="field field-full" data-pull-hash th:hidden="${validation != 'HASH'}">
+    <span class="field-label">清单文件名</span>
+    <span class="mono">_manifest.json / _manifest.xml</span>
+    <div class="field-help">
+      <a th:href="@{/samples/example_manifest.json}" download>下载 JSON 样例</a>
+      <a th:href="@{/samples/example_manifest.xml}" download>下载 XML 样例</a>
+    </div>
+  </div>
+  <div class="field field-full" data-pull-hash th:hidden="${validation != 'HASH'}">
+    <span class="field-label">就绪标记文件名</span>
+    <span class="mono">_manifest.json.ok / _manifest.xml.ok</span>
+    <span class="field-help">业务文件和清单写完后，保留原清单，另建一个以完整清单文件名加 .ok 命名的 0 字节文件。</span>
+  </div>
+</th:block>
+
 <dialog th:fragment="confirmModal" id="confirm-modal" class="modal-dialog" aria-labelledby="confirm-modal-title">
   <div class="modal-header">
     <span class="modal-icon-warn" aria-hidden="true">
@@ -108,6 +137,25 @@
     <button type="button" class="btn btn-danger" data-modal-confirm>确认</button>
   </div>
 </dialog>
+
+<dialog th:fragment="directoryDialog(id, title, url)" th:id="${id}" class="modal-dialog directory-dialog"
+        th:aria-labelledby="${id + '-title'}" th:data-url="${url}">
+  <div class="modal-header"><h3 th:id="${id + '-title'}" th:text="${title}"></h3></div>
+  <div class="modal-body">
+    <p data-directory-path class="mono directory-path" tabindex="-1"></p>
+    <button data-directory-parent type="button" class="btn btn-secondary" hidden>返回上一级</button>
+    <p data-directory-status role="status"></p>
+    <ul data-directory-children class="directory-list" aria-label="子目录"></ul>
+  </div>
+  <form class="modal-footer" method="dialog">
+    <button class="btn btn-secondary" autofocus>取消</button>
+    <button type="button" data-directory-choose class="btn btn-primary" disabled>选择当前目录</button>
+  </form>
+</dialog>
+
+<dialog th:fragment="remoteDirectoryDialog(title, url)" th:replace="~{fragments :: directoryDialog('remote-directories', ${title}, ${url})}"></dialog>
+
+<dialog th:fragment="localDirectoryDialog" th:replace="~{fragments :: directoryDialog('local-directories', '选择本地系统目录', @{/config/local-directories})}"></dialog>
 
 </body>
 </html>

@@ -29,6 +29,15 @@ public class ProbeRunner {
     private static Thread daemon(Runnable r, String name) { Thread thread = new Thread(r, name); thread.setDaemon(true); return thread; }
 
     public String start(String endpointId, long revision) {
+        return start(endpointId, revision, false);
+    }
+
+    /** 仅验证远端节点连通性、主机/证书指纹及账号认证，不探测具体业务目录。 */
+    public String startConnectivityCheck(String endpointId, long revision) {
+        return start(endpointId, revision, true);
+    }
+
+    private String start(String endpointId, long revision, boolean connectivityOnly) {
         EndpointProbe p = store.create(endpointId, revision);
         EndpointRevision r = revisions.findById(p.revisionId).orElseThrow();
         AtomicReference<RemoteFileClient> active = new AtomicReference<>();
@@ -42,7 +51,7 @@ public class ProbeRunner {
                         if (client != null) try { client.close(); } catch (IOException ignored) { /* residuals are persisted before writes */ }
                     } finally { store.stop(p.id, "TIMED_OUT"); }
                 }, r.timeoutSeconds * 6L, TimeUnit.SECONDS);
-                try { run(p, r, active, cancelled); }
+                try { run(p, r, active, cancelled, connectivityOnly); }
                 finally { deadline.cancel(false); }
             });
         } catch (RejectedExecutionException e) {
@@ -52,19 +61,26 @@ public class ProbeRunner {
         return p.id;
     }
 
-    private void run(EndpointProbe p, EndpointRevision r, AtomicReference<RemoteFileClient> active, AtomicBoolean cancelled) {
+    private void run(EndpointProbe p, EndpointRevision r, AtomicReference<RemoteFileClient> active,
+                     AtomicBoolean cancelled, boolean connectivityOnly) {
+        boolean connected = false;
         try (RemoteFileClient client = factory.connect(r, created -> {
             active.set(created);
             if (cancelled.get()) try { created.close(); } catch (IOException ignored) { }
         })) {
             if (cancelled.get()) throw new Stopped();
-            new Execution(p, r, client).probe();
+            connected = true;
+            if (connectivityOnly) {
+                p.details = "CONNECT: OK";
+            } else {
+                new Execution(p, r, client).probe();
+            }
             if (cancelled.get()) return;
             p.status = "COMPLETED";
         } catch (Stopped e) { return;
         } catch (IOException | RuntimeException e) {
             if (cancelled.get()) return;
-            p.status = "FAILED"; p.details += "\nCONNECT_OR_SESSION: " + reason(e);
+            p.status = "FAILED"; p.details += (connected ? "\nSESSION: " : "\nCONNECT: ") + reason(e);
         } finally { active.set(null); }
         store.finish(p);
     }
@@ -109,46 +125,84 @@ public class ProbeRunner {
             if (!stage("PROBE_DIRECTORY", () -> {
                 if (!client.lstat(base).directory) throw new IOException("NOT_DIRECTORY");
             })) return;
-            String directory = base + "/.sharing-probe-" + UUID.randomUUID().toString().replace("-", "");
-            residuals.add(directory); progress();
-            if (!stage("MKDIR", () -> client.mkdir(directory))) return; // uncertain creation is retained for operator review
-            String payload = directory + "/payload", renamed = directory + "/renamed";
-            byte[] bytes = new byte[4096]; new SecureRandom().nextBytes(bytes);
-            try {
-                residuals.add(payload); progress();
-                p.canWrite = stage("WRITE", () -> client.write(payload, new ByteArrayInputStream(bytes)));
-                if (p.canWrite) {
-                    p.verified = stage("SIZE_AND_READBACK_SHA256", () -> {
-                        if (client.lstat(payload).size != bytes.length) throw new IOException("SIZE_MISMATCH");
-                        Digest sink = new Digest(bytes.length); client.read(payload, sink);
-                        if (sink.count != bytes.length || !MessageDigest.isEqual(sink.hash.digest(), sha256().digest(bytes)))
-                            throw new IOException("CONTENT_MISMATCH");
-                    });
-                    residuals.add(renamed); progress();
-                    p.canRename = stage("RENAME", () -> {
-                        client.rename(payload, renamed);
-                        if (client.lstat(renamed).size != bytes.length) throw new IOException("RENAME_RESULT_UNVERIFIED");
-                    });
-                    if (p.canRename) residuals.remove(payload);
-                }
-            } finally {
-                for (String path : new ArrayList<>(residuals)) {
-                    if (path.equals(directory)) continue;
-                    if (stage("CLEANUP_FILE", () -> client.deleteTemporary(path, false))) residuals.remove(path);
-                }
-                if (stage("CLEANUP_DIRECTORY", () -> client.deleteTemporary(directory, true))) {
-                    // A successful non-recursive rmdir proves the directory (and all candidate files) no longer exists.
-                    residuals.clear();
-                }
-                progress();
-            }
+            WriteProbeOutcome outcome = probeWriteBase(client, base, residuals, this::stage, this::progress);
+            p.canWrite = outcome.canWrite;
+            p.verified = outcome.verified;
+            p.canRename = outcome.canRename;
         }
     }
 
-    private static String reason(Exception e) {
+    @FunctionalInterface
+    public interface StageExecutor {
+        boolean run(String name, IoAction action);
+    }
+
+    public static final class WriteProbeOutcome {
+        public boolean canWrite;
+        public boolean verified;
+        public boolean canRename;
+    }
+
+    /** 在指定探测根目录下执行独占写入、大小与 SHA-256 回读、重命名及自动清理。 */
+    public static WriteProbeOutcome probeWriteBase(RemoteFileClient client, String base, Set<String> residuals,
+                                                   StageExecutor stage, Runnable onProgress) {
+        WriteProbeOutcome outcome = new WriteProbeOutcome();
+        String directory = ("/".equals(base) ? "" : base) + "/.sharing-probe-" + UUID.randomUUID().toString().replace("-", "");
+        residuals.add(directory);
+        onProgress.run();
+        if (!stage.run("MKDIR", () -> client.mkdir(directory))) return outcome;
+        String payload = directory + "/payload", renamed = directory + "/renamed";
+        byte[] bytes = new byte[4096];
+        new SecureRandom().nextBytes(bytes);
+        try {
+            residuals.add(payload);
+            onProgress.run();
+            outcome.canWrite = stage.run("WRITE", () -> client.write(payload, new ByteArrayInputStream(bytes)));
+            if (outcome.canWrite) {
+                outcome.verified = stage.run("SIZE_AND_READBACK_SHA256", () -> {
+                    if (client.lstat(payload).size != bytes.length) throw new IOException("SIZE_MISMATCH");
+                    Digest sink = new Digest(bytes.length);
+                    client.read(payload, sink);
+                    if (sink.count != bytes.length || !MessageDigest.isEqual(sink.hash.digest(), sha256().digest(bytes)))
+                        throw new IOException("CONTENT_MISMATCH");
+                });
+                residuals.add(renamed);
+                onProgress.run();
+                outcome.canRename = stage.run("RENAME", () -> {
+                    client.rename(payload, renamed);
+                    if (client.lstat(renamed).size != bytes.length) throw new IOException("RENAME_RESULT_UNVERIFIED");
+                });
+                if (outcome.canRename) residuals.remove(payload);
+            }
+        } finally {
+            for (String path : new ArrayList<>(residuals)) {
+                if (path.equals(directory)) continue;
+                if (stage.run("CLEANUP_FILE", () -> client.deleteTemporary(path, false))) residuals.remove(path);
+            }
+            if (stage.run("CLEANUP_DIRECTORY", () -> client.deleteTemporary(directory, true))) {
+                residuals.clear();
+            }
+            onProgress.run();
+        }
+        return outcome;
+    }
+
+    public static String reason(Exception e) {
         if (e instanceof UnknownHostException) return "DNS_FAILED";
-        if (e instanceof SocketTimeoutException || e instanceof java.io.InterruptedIOException) return "TIMEOUT";
+        if (e instanceof java.io.InterruptedIOException) {
+            String code = e.getMessage();
+            return code != null && code.matches("FTPS?_[A-Z_]+_TIMEOUT") ? code : "TIMEOUT";
+        }
         if (e instanceof ConnectException) return "CONNECTION_FAILED";
+        if (e instanceof javax.net.ssl.SSLHandshakeException) {
+            for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
+                if (cause instanceof java.security.cert.CertificateExpiredException) return "FTPS_CERTIFICATE_EXPIRED";
+                if (cause instanceof java.security.cert.CertificateNotYetValidException) return "FTPS_CERTIFICATE_NOT_YET_VALID";
+                if (cause instanceof java.security.cert.CertificateException && "FTPS_CERTIFICATE_PIN_MISMATCH".equals(cause.getMessage()))
+                    return "FTPS_CERTIFICATE_PIN_MISMATCH";
+            }
+            return "TLS_HANDSHAKE_FAILED";
+        }
         String message = e.getMessage();
         if (message != null && message.matches("[A-Z][A-Z0-9_]{1,100}")) return message;
         if (e instanceof org.apache.sshd.sftp.common.SftpException)
@@ -168,7 +222,7 @@ public class ProbeRunner {
             count += length; hash.update(bytes, offset, length);
         }
     }
-    @FunctionalInterface private interface IoAction { void run() throws IOException; }
+    @FunctionalInterface public interface IoAction { void run() throws IOException; }
     private static final class Stopped extends RuntimeException { }
     @PreDestroy public void close() { workers.shutdownNow(); timer.shutdownNow(); }
 }

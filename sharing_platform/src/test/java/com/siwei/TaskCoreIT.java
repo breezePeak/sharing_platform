@@ -102,7 +102,6 @@ class TaskCoreIT {
     }
 
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
-        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
@@ -110,12 +109,8 @@ class TaskCoreIT {
         p.add("platform.transfers.callers.test.notification-url", () -> "http://127.0.0.1:" + receiverPort() + "/notify");
         p.add("platform.transfers.callers.test.xml-feedback-url", () -> "http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doAsk");
         p.add("platform.transfers.callers.test.xml-completion-url", () -> "http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doComplete");
-        p.add("platform.transfers.callers.test.routes.weather.endpoint-id", () -> ENDPOINT);
-        p.add("platform.transfers.callers.test.routes.weather.source-root", () -> "local");
-        p.add("platform.transfers.callers.test.routes.weather.target-root", () -> "output");
         p.add("platform.transfers.callers.outsider.endpoint-ids[0]", () -> OUTSIDER_ENDPOINT);
         p.add("platform.transfers.push-enabled", () -> false);
-        p.add("platform.endpoints.local-roots.local", () -> System.getProperty("java.io.tmpdir"));
     }
 
     @TestConfiguration static class ProcessorConfig {
@@ -153,7 +148,6 @@ class TaskCoreIT {
     @Autowired TaskWorker worker;
     @Autowired NotificationDispatcher dispatcher;
     @Autowired com.siwei.web.TransferController controller;
-    @Autowired TransferSettings transferSettings;
     @Autowired JdbcTemplate db;
     @Autowired MockMvc mvc;
     @org.springframework.boot.web.server.LocalServerPort int httpPort;
@@ -163,11 +157,22 @@ class TaskCoreIT {
         db.update("UPDATE endpoint SET revision=1 WHERE id=?", ENDPOINT);
         db.update("INSERT INTO endpoint_revision (id,endpoint_id,revision,name,protocol,host,port,username,auth,read_root,write_root,local_source_ref,local_target_ref,timeout_seconds,concurrency,passive,isolated_ftp_root,created_at) VALUES (?,?,1,'test','FTP','127.0.0.1',21,'test','PASSWORD','/in','/out','local','local',5,2,true,true,now()) ON CONFLICT (endpoint_id,revision) DO NOTHING",
                 UUID.randomUUID().toString(), ENDPOINT);
+        db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES ('weather',?,?,?,true) "
+                + "ON CONFLICT DO NOTHING", ENDPOINT, System.getProperty("java.io.tmpdir"), "output");
     }
 
     private String request(String id) {
         return "{\"taskId\":\"" + id + "\",\"direction\":\"PUSH\",\"endpointId\":\"" + ENDPOINT
-                + "\",\"sourceRoot\":\"local\",\"targetPath\":\"output\",\"products\":[{\"productId\":\"p\",\"productPath\":\"p\"}]}";
+                + "\",\"sourceCode\":\"weather\",\"targetPath\":\"output\",\"products\":[{\"productId\":\"p\",\"productPath\":\"p\"}]}";
+    }
+
+    private String request(String id, String endpoint) {
+        return request(id).replace(ENDPOINT, endpoint).replace("\"weather\"", "\"route-" + endpoint + "\"");
+    }
+
+    private void configureFixtureRoute(String endpoint) {
+        db.update("INSERT INTO push_route(route_type,endpoint_id,source_directory,target_root,enabled) VALUES (?,?,?,?,true)",
+                "route-" + endpoint, endpoint, System.getProperty("java.io.tmpdir"), "output");
     }
 
     private static String xmlRequest(String taskId, String productId) {
@@ -209,7 +214,8 @@ class TaskCoreIT {
         String canonical = db.queryForObject("SELECT canonical_request FROM transfer_task WHERE id=?", String.class, accepted.taskRecordId);
         String originalStatus = db.queryForObject("SELECT status FROM transfer_task WHERE id=?", String.class, accepted.taskRecordId);
         String[] changed = {
-                body.replace("\"direction\":\"PUSH\"", "\"direction\":\"PULL\""),
+                "{\"taskId\":\"four-conflicts\",\"direction\":\"PULL\",\"endpointId\":\"" + ENDPOINT
+                        + "\",\"listenerId\":\"" + UUID.randomUUID() + "\"}",
                 body.replace(ENDPOINT, UUID.randomUUID().toString()),
                 body.replace("\"productId\":\"p\"", "\"productId\":\"q\""),
                 body.replace("\"targetPath\":\"output\"", "\"targetPath\":\"elsewhere\"")
@@ -246,6 +252,8 @@ class TaskCoreIT {
         var accepted = service.accept("test", service.parseJson(body), body, "JSON");
         await(() -> receivedByTask.getOrDefault(accepted.taskRecordId, new AtomicInteger()).get() >= 1);
         await(() -> "RETRY_WAIT".equals(notificationStatus(accepted.taskRecordId)));
+        assertThat(db.queryForObject("SELECT last_error FROM transfer_notification WHERE task_id=?", String.class,
+                accepted.taskRecordId)).isEqualTo("IOException");
         db.update("UPDATE transfer_notification SET next_attempt_at=now() WHERE task_id=?", accepted.taskRecordId);
         await(() -> "ACKED".equals(notificationStatus(accepted.taskRecordId)));
         assertThat(executionsByTask.get("ack-loss").get()).isEqualTo(1);
@@ -291,9 +299,11 @@ class TaskCoreIT {
     @Test void configuredCallerSelectsEndpointAndQueryScope() throws Exception {
         mvc.perform(post("/api/transfers/tasks").contentType("application/json").content(request("no-caller")))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("CALLER_REQUIRED"));
-        mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "outsider")
-                .contentType("application/json").content(request("wrong-endpoint")))
-                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ENDPOINT_FORBIDDEN"));
+        String outsiderLocation = mvc.perform(post("/api/transfers/tasks").header("X-Caller-Id", "outsider")
+                .contentType("application/json").content(request("shared-endpoint")))
+                .andExpect(status().isAccepted()).andReturn().getResponse().getHeader("Location");
+        mvc.perform(get(outsiderLocation).header("X-Caller-Id", "test"))
+                .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"));
         mvc.perform(get("/api/transfers/tasks/" + UUID.randomUUID()).header("X-Caller-Id", "test"))
                 .andExpect(status().isNotFound());
         String body = request("private");
@@ -360,7 +370,7 @@ class TaskCoreIT {
 
     @Test void xmlCannotReuseAJsonTaskWithDifferentCallbacksAndXxeDoesNotReachDatabase() {
         String productId = "12345678901234567890123456789012";
-        String body = request("cross-format").replace("\"sourceRoot\"", "\"sourceCode\":\"weather\",\"sourceRoot\"")
+        String body = request("cross-format")
                 .replace("\"productId\":\"p\"", "\"productId\":\"" + productId + "\"");
         service.accept("test", service.parseJson(body), body, "JSON");
         String xml = xmlRequest("cross-format", productId);
@@ -379,7 +389,7 @@ class TaskCoreIT {
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
         String xml = xmlRequest("xml-first", id32);
         var first = service.accept("test", service.parseXml(xml), xml, "XML");
-        String json = request("xml-first").replace("\"sourceRoot\"", "\"sourceCode\":\"weather\",\"sourceRoot\"")
+        String json = request("xml-first")
                 .replace("\"productId\":\"p\"", "\"productId\":\"" + id32 + "\"");
         assertThatThrownBy(() -> service.accept("test", service.parseJson(json), json, "JSON"))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class).hasMessageContaining("TASK_ID_CONFLICT");
@@ -406,17 +416,15 @@ class TaskCoreIT {
     @Test void xmlReplayKeepsOriginalRouteWhenConfigurationChanges() {
         String xml = xmlRequest("route-stable", "12345678901234567890123456789012");
         var first = service.accept("test", service.parseXml(xml), xml, "XML");
-        TransferSettings.Caller caller = transferSettings.getCallers().get("test");
-        var routes = caller.getRoutes();
         try {
-            caller.setRoutes(Map.of());
-            caller.setXmlCompletionUrl(null);
+            db.update("DELETE FROM push_route WHERE route_type='weather'");
+            db.update("UPDATE transfer_caller SET xml_completion_url=NULL WHERE id='test'");
             var replay = service.accept("test", service.parseXml(xml), xml, "XML");
             assertThat(replay.reused).isTrue();
             assertThat(replay.taskRecordId).isEqualTo(first.taskRecordId);
         } finally {
-            caller.setRoutes(routes);
-            caller.setXmlCompletionUrl("http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doComplete");
+            db.update("UPDATE transfer_caller SET xml_completion_url=? WHERE id='test'",
+                    "http://127.0.0.1:" + receiverPort() + "/restful/cloudyingyong/doComplete");
         }
     }
 
@@ -552,24 +560,24 @@ class TaskCoreIT {
         var r = new com.siwei.endpoint.EndpointRevision(); r.id = UUID.randomUUID().toString(); r.endpointId = endpoint.id;
         r.revision = 1; r.name = "capacity"; r.protocol = com.siwei.endpoint.EndpointRevision.Protocol.FTP;
         r.host = "127.0.0.1"; r.port = 21; r.username = "test"; r.auth = com.siwei.endpoint.EndpointRevision.Auth.PASSWORD;
-        r.writeRoot = "/out"; r.localSourceRef = "local"; r.timeoutSeconds = 1; r.concurrency = 1;
+        r.writeRoot = "/out"; r.timeoutSeconds = 1; r.concurrency = 1;
         r.passive = r.isolatedFtpRoot = true; r.createdAt = java.time.Instant.now(); endpointRevisions.saveAndFlush(r);
-        transferSettings.getCallers().get("test").getEndpointIds().add(endpoint.id);
+        configureFixtureRoute(endpoint.id);
         return endpoint.id;
     }
 
     @Test void endpointLimitQueuesTasksSharesProbeCapacityAndDoesNotBlockOtherEndpoints() throws Exception {
         String endpoint = capacityEndpoint(), other = capacityEndpoint();
         blockedStarted.set(0); blockRelease = new CountDownLatch(1);
-        String firstBody = request("block-capacity-1").replace(ENDPOINT, endpoint);
-        String secondBody = request("block-capacity-2").replace(ENDPOINT, endpoint);
+        String firstBody = request("block-capacity-1", endpoint);
+        String secondBody = request("block-capacity-2", endpoint);
         var first = service.accept("test", service.parseJson(firstBody), firstBody, "JSON");
         var second = service.accept("test", service.parseJson(secondBody), secondBody, "JSON");
         try {
             await(() -> blockedStarted.get() == 1);
             assertThat(service.get("test", second.taskRecordId).executionStatus).isEqualTo("QUEUED");
             assertThatThrownBy(() -> probeStore.create(endpoint, 1)).isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
-            String body = request("capacity-other").replace(ENDPOINT, other);
+            String body = request("capacity-other", other);
             var independent = service.accept("test", service.parseJson(body), body, "JSON");
             await(() -> service.get("test", independent.taskRecordId).executionStatus.equals("SUCCEEDED"));
             assertThat(blockedStarted.get()).isEqualTo(1);
@@ -578,12 +586,12 @@ class TaskCoreIT {
                 && service.get("test", second.taskRecordId).executionStatus.equals("SUCCEEDED"));
         var probe = probeStore.create(endpoint, 1);
         try {
-            String failedBody = request("capacity-failure").replace(ENDPOINT, endpoint);
+            String failedBody = request("capacity-failure", endpoint);
             var failed = service.accept("test", service.parseJson(failedBody), failedBody, "JSON");
             worker.poll(); assertThat(service.get("test", failed.taskRecordId).executionStatus).isEqualTo("QUEUED");
             probeStore.stop(probe.id, "COMPLETED");
             await(() -> service.get("test", failed.taskRecordId).executionStatus.equals("FAILED"));
-            String body = request("capacity-after-failure").replace(ENDPOINT, endpoint);
+            String body = request("capacity-after-failure", endpoint);
             var after = service.accept("test", service.parseJson(body), body, "JSON");
             await(() -> service.get("test", after.taskRecordId).executionStatus.equals("SUCCEEDED"));
         } finally { probeStore.stop(probe.id, "COMPLETED"); }
@@ -594,13 +602,13 @@ class TaskCoreIT {
         try (StreamingFtpServer server = new StreamingFtpServer(StreamingFtpServer.Fault.STALLED_STOR)) {
             var form = new com.siwei.endpoint.EndpointForm(); form.name = "real stall"; form.host = "127.0.0.1";
             form.port = server.port(); form.username = "tester"; form.password = "test-only"; form.writeRoot = "/";
-            form.localSourceRef = "local"; form.isolatedFtpRoot = true; form.timeoutSeconds = 1;
+            form.isolatedFtpRoot = true; form.timeoutSeconds = 1;
             String endpoint = endpointService.save(null, form);
-            transferSettings.getCallers().get("test").getEndpointIds().add(endpoint);
-            String body = request("stall-real").replace(ENDPOINT, endpoint);
+            configureFixtureRoute(endpoint);
+            String body = request("stall-real", endpoint);
             var stalled = service.accept("test", service.parseJson(body), body, "JSON");
             await(() -> server.started.get() == 1);
-            String next = request("after-real-stall").replace(ENDPOINT, endpoint);
+            String next = request("after-real-stall", endpoint);
             var queued = service.accept("test", service.parseJson(next), next, "JSON");
             worker.poll(); assertThat(service.get("test", queued.taskRecordId).executionStatus).isEqualTo("QUEUED");
             await(() -> service.get("test", queued.taskRecordId).executionStatus.equals("SUCCEEDED"));
@@ -613,24 +621,23 @@ class TaskCoreIT {
     }
 
     @Test void versionedRouteFreezesPathsAndNotificationsAndReplaySurvivesDisable() throws Exception {
-        var caller = transferSettings.getCallers().get("test");
-        var route = new TransferSettings.Route(); route.setEndpointId(ENDPOINT); route.setSourceRoot("local");
-        route.setTargetRoot("output"); route.setVersion("r1"); route.setNotificationUrl(caller.getNotificationUrl());
-        caller.getRoutes().put("route-test", route);
+        db.update("INSERT INTO push_route(legacy_caller_id,route_type,endpoint_id,source_directory,target_root,enabled,legacy_version,notification_url) "
+                + "VALUES ('test','route-test',?,?,?,true,'r1',?)", ENDPOINT, System.getProperty("java.io.tmpdir"), "output",
+                "http://127.0.0.1:" + receiverPort() + "/notify");
         try {
-            String body = request("route-snapshot").replace("\"sourceRoot\"", "\"sourceCode\":\"route-test\",\"sourceRoot\"");
+            String body = request("route-snapshot").replace("\"weather\"", "\"route-test\"");
             var accepted = service.accept("test", service.parseJson(body), body, "JSON");
             String frozen = db.queryForObject("SELECT push_route_snapshot FROM transfer_task WHERE id=?", String.class, accepted.taskRecordId);
             assertThat(frozen).contains("\"version\":\"r1\"", "\"targetRoot\":\"/out/output\"");
-            route.setVersion("r2"); route.setEnabled(false); route.setNotificationUrl("https://different.example/notify");
+            db.update("UPDATE push_route SET legacy_version='r2',enabled=false,notification_url='https://different.example/notify' WHERE route_type='route-test'");
             assertThat(service.accept("test", service.parseJson(body), body, "JSON").reused).isTrue();
             assertThat(db.queryForObject("SELECT push_route_snapshot FROM transfer_task WHERE id=?", String.class, accepted.taskRecordId)).isEqualTo(frozen);
             String fresh = body.replace("route-snapshot", "route-disabled");
             assertThatThrownBy(() -> service.accept("test", service.parseJson(fresh), fresh, "JSON")).hasMessageContaining("ROUTE_DISABLED");
-            route.setEnabled(true);
+            db.update("UPDATE push_route SET enabled=true WHERE route_type='route-test'");
             String outside = fresh.replace("output", "outside");
             assertThatThrownBy(() -> service.accept("test", service.parseJson(outside), outside, "JSON")).hasMessageContaining("INVALID_TASK");
-        } finally { caller.getRoutes().remove("route-test"); }
+        } finally { db.update("DELETE FROM push_route WHERE route_type='route-test'"); }
     }
 
     @Test void wrongAckStopsAtConfiguredAttemptLimit() throws Exception {

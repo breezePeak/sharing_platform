@@ -1,0 +1,86 @@
+<div xmlns:th="http://www.thymeleaf.org" th:fragment="lists" data-live-activity tabindex="-1">
+  <section class="card" id="task-activity" aria-labelledby="task-activity-title">
+    <div class="card-header">
+      <h2 class="card-title" id="task-activity-title">正在进行的任务</h2>
+      <a th:href="@{/tasks}">任务中心</a>
+    </div>
+    <div class="card-body" th:if="${#lists.isEmpty(liveTasks)}">本页暂无进行中的任务</div>
+    <div class="table-wrap" data-refresh-scroll="tasks" th:unless="${#lists.isEmpty(liveTasks)}">
+      <table class="data-table live-task-table">
+        <thead><tr><th>任务编号 / 方向</th><th>连接节点</th><th>当前阶段</th><th>传输进度</th></tr></thead>
+        <tbody>
+          <tr th:each="task : ${liveTasks}">
+            <td>
+              <a class="cell-main mono" th:href="@{/tasks/{id}(id=${task.id})}" th:text="${task.external_task_id}"></a>
+              <div class="cell-sub" th:text="${ui.direction(task.direction)}"></div>
+            </td>
+            <td>
+              <span th:text="${task.endpoint_name}"></span>
+              <div class="cell-sub" th:text="${task.protocol}"></div>
+            </td>
+            <td>
+              <span class="badge badge-dot" th:classappend="${ui.taskTone(task.status, task.acceptance_status, 0)}"
+                    th:text="${ui.taskStatus(task.status)}"></span>
+              <div class="cell-sub" th:if="${task.display != task.status || task.phase != task.status}"
+                   th:text="${task.display != task.status ? task.display : ui.phase(task.phase)}"></div>
+              <code class="cell-sub" th:if="${task.current_file != null}" th:text="${task.current_file}"></code>
+            </td>
+            <td>
+              <div class="progress-head">
+                <span th:text="${task.known ? ui.bytes(task.sent) + ' / ' + ui.bytes(task.bytes) : '已传输 ' + ui.bytes(task.sent) + ' · 总量待确认'}"></span>
+                <strong th:if="${task.percent != null}" th:text="|${task.percent}%|"></strong>
+              </div>
+              <progress class="bar" max="100" th:if="${task.percent != null}" th:value="${task.percent}"
+                        aria-label="已传输业务字节比例"></progress>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <nav class="pagination-bar" th:if="${taskPage > 0 || moreLiveTasks}" aria-label="任务分页">
+      <span th:text="|第 ${taskPage + 1L} 页|"></span>
+      <div class="btn-group">
+        <a class="btn btn-secondary btn-sm" th:if="${taskPage > 0}"
+           th:href="@{/services#task-activity(taskPage=${taskPage - 1},discoveryPage=${discoveryPage})}">上一页</a>
+        <a class="btn btn-secondary btn-sm" th:if="${moreLiveTasks}"
+           th:href="@{/services#task-activity(taskPage=${taskPage + 1},discoveryPage=${discoveryPage})}">下一页</a>
+      </div>
+    </nav>
+  </section>
+
+  <section class="card" id="discovery-activity" aria-labelledby="discovery-activity-title">
+    <div class="card-header">
+      <h2 class="card-title" id="discovery-activity-title">等待生成拉取任务的文件</h2>
+    </div>
+    <div class="card-body" th:if="${#lists.isEmpty(pendingDiscoveries)}">本页暂无等待生成拉取任务的文件</div>
+    <div class="table-wrap" data-refresh-scroll="discoveries" th:unless="${#lists.isEmpty(pendingDiscoveries)}">
+      <table class="data-table">
+        <thead><tr><th>监听</th><th>发现时间</th><th>待生成任务的文件</th></tr></thead>
+        <tbody>
+          <tr th:each="batch : ${pendingDiscoveries}">
+            <td>
+              <a class="cell-main" th:href="@{/config/listeners/{id}/runs/{run}/discoveries(id=${batch.listener_id},run=${batch.run_id},page=0)}"
+                 th:text="${batch.listener_name}"></a>
+            </td>
+            <td class="mono" th:text="${ui.time(batch.ended_at)}"></td>
+            <td>
+              <span th:text="|${batch.file_count} 个文件|"></span>
+              <code class="cell-sub" th:text="${batch.first_file}"></code>
+              <code class="cell-sub" th:if="${batch.second_file != null}" th:text="${batch.second_file}"></code>
+              <code class="cell-sub" th:if="${batch.third_file != null}" th:text="${batch.third_file}"></code>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <nav class="pagination-bar" th:if="${discoveryPage > 0 || moreDiscoveries}" aria-label="待生成任务的文件分页">
+      <span th:text="|第 ${discoveryPage + 1L} 页|"></span>
+      <div class="btn-group">
+        <a class="btn btn-secondary btn-sm" th:if="${discoveryPage > 0}"
+           th:href="@{/services#discovery-activity(taskPage=${taskPage},discoveryPage=${discoveryPage - 1})}">上一页</a>
+        <a class="btn btn-secondary btn-sm" th:if="${moreDiscoveries}"
+           th:href="@{/services#discovery-activity(taskPage=${taskPage},discoveryPage=${discoveryPage + 1})}">下一页</a>
+      </div>
+    </nav>
+  </section>
+</div>

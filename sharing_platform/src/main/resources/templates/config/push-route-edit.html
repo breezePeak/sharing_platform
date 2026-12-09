@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>推送路由 · 应急数据共享平台</title>
-  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <link rel="stylesheet" th:href="@{/css/app.css(v=202612081830)}">
   <script defer th:src="@{/js/console.js}"></script>
+  <script defer th:src="@{/js/route-directories.js(v=2)}"></script>
 </head>
 <body>
 <div class="app-shell">
@@ -20,7 +21,6 @@
     <main class="page-body">
       <div class="page-intro"><div>
         <h1 th:text="${editing ? '编辑推送路由' : '新增推送路由'}"></h1>
-        <p class="page-subtitle">按调用方和任务单 type 指定目标连接与交付目录。</p>
       </div></div>
       <div class="alert alert-danger form-container" role="alert" th:if="${validationMessage}" th:text="${validationMessage}"></div>
       <div class="alert alert-warning form-container" th:if="${#lists.isEmpty(endpoints)}">请先在 <a th:href="@{/config/endpoints/new}">连接管理</a> 新增 FTP、FTPS 或 SFTP 连接。</div>
@@ -31,46 +31,54 @@
         <div class="form-block">
           <div class="form-grid">
             <div class="field">
-              <label class="field-label" for="push-caller">调用方</label>
-              <input th:if="${editing}" id="push-caller" name="caller" th:value="${caller}" readonly>
-              <select th:unless="${editing}" id="push-caller" name="caller" required>
-                <option value="">请选择调用方</option>
-                <option th:each="item : ${callers}" th:value="${item.key}" th:text="${item.key}" th:selected="${item.key == caller}"></option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="field-label" for="push-type">任务单 type</label>
+              <label class="field-label" for="push-type">任务单类型</label>
               <input id="push-type" name="type" class="mono" maxlength="100" th:value="${routeType}" th:readonly="${editing}" placeholder="例如：P6D-01" required>
             </div>
             <div class="field">
               <label class="field-label" for="push-endpoint">目标连接</label>
               <select id="push-endpoint" name="endpointId" required>
-                <option value="">请选择调用方已授权的连接</option>
+                <option value="">请选择目标连接</option>
                 <option th:each="ep : ${endpoints}" th:value="${ep.endpointId}" th:text="|${ep.name} · ${ep.protocol}|"
                         th:selected="${ep.endpointId == endpointId}"></option>
               </select>
             </div>
             <div class="field">
-              <label class="field-label" for="push-source">本地源根目录</label>
-              <select id="push-source" name="sourceRoot" required>
-                <option value="">请选择本地源根</option>
-                <option th:each="root : ${localRoots}" th:value="${root.key}" th:text="|${root.key} · ${root.value}|"
-                        th:selected="${root.key == sourceRoot}"></option>
-              </select>
+              <label class="field-label" for="push-source">本地源目录</label>
+              <div class="input-with-action">
+                <input id="push-source" name="sourceRoot" class="mono" maxlength="1000" th:value="${sourceRoot}"
+                       placeholder="例如：F:\待推送\遥感" required>
+                <button type="button" class="btn btn-browse" aria-haspopup="dialog"
+                        data-local-picker="push-source" data-local-writable="false">
+                  <svg th:replace="~{fragments :: folderIcon}"></svg><span>选择目录</span>
+                </button>
+              </div>
+              <span class="field-help">可手动填写或点击选择当前系统上的绝对目录。</span>
             </div>
             <div class="field">
-              <label class="field-label" for="push-target">FTP 目标目录</label>
-              <input id="push-target" name="targetRoot" class="mono" maxlength="1000" th:value="${targetRoot}" placeholder="例如：/data/test-delivery" required>
-              <span class="field-help">填写 FTP 上已存在的绝对目录。系统会自动在该目录验证写入权限。</span>
+              <label class="field-label" for="push-target">远程目标目录</label>
+              <div class="input-with-action">
+                <input id="push-target" name="targetRoot" class="mono" maxlength="1000" th:value="${targetRoot}" placeholder="例如：/data/test-delivery" required>
+                <button type="button" class="btn btn-browse" aria-haspopup="dialog"
+                        data-remote-picker="push-target" data-endpoint-required="请先选择目标连接。">
+                  <svg th:replace="~{fragments :: folderIcon}"></svg><span>选择目录</span>
+                </button>
+              </div>
+              <span class="field-help">可浏览或手动填写已存在的绝对目录。执行推送与点击测试时均会在该目录下验证读写与清理能力。</span>
+              <span id="directory-error" class="field-help" role="alert" hidden></span>
             </div>
             <div class="field"><label class="checkbox-inline"><input type="checkbox" name="enabled" value="true" th:checked="${enabled}">启用路由</label></div>
           </div>
+          <div class="route-test-panel" data-route-test-panel hidden aria-live="polite"></div>
         </div>
         <div class="form-actions-bar">
           <a class="btn btn-secondary" th:href="@{/config/routes#push-config}">取消</a>
+          <button type="button" class="btn btn-secondary" data-route-test="push"
+                  th:data-test-url="@{/config/push/routes/test}">测试</button>
           <button class="btn btn-primary" type="submit" th:disabled="${#lists.isEmpty(endpoints)}">保存路由</button>
         </div>
       </form>
+      <dialog th:replace="~{fragments :: remoteDirectoryDialog('选择远程目标目录', @{/config/push/routes/directories})}"></dialog>
+      <dialog th:replace="~{fragments :: localDirectoryDialog}"></dialog>
     </main>
   </div>
 </div>

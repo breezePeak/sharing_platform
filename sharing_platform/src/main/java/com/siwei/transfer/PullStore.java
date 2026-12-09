@@ -39,6 +39,29 @@ public class PullStore {
         update("UPDATE transfer_task SET pull_config=? WHERE id=?", config, task);
     }
 
+    public void wakeLegacyHashTasks() {
+        String legacy = "t.direction='PULL' AND cast(t.pull_config AS json)->>'validation'='HASH' "
+                + "AND coalesce(cast(t.pull_config AS json)->>'" + PullManifest.MARKER_MODE + "','false')<>'true'";
+        update("UPDATE transfer_notification n SET status='NEEDS_ATTENTION',last_error=?,claim_id=NULL,claimed_at=NULL "
+                + "FROM transfer_task t WHERE n.task_id=t.id AND n.stage='PRECHECK' AND n.status<>'ACKED' "
+                + "AND t.status='WAITING_FEEDBACK' AND " + legacy, PullManifest.CUTOVER);
+        update("UPDATE transfer_task t SET status='QUEUED',phase='RETRY_WAIT',next_run_at=now(),claim_id=NULL,claimed_at=NULL,"
+                + "reconcile_attempts=0,updated_at=now(),version=version+1 WHERE " + legacy
+                + " AND (t.status='WAITING_FEEDBACK' OR (t.status IN ('QUEUED','WAITING_SOURCE') AND (NOT t.pull_scan_complete OR "
+                + "EXISTS (SELECT 1 FROM pull_task_unit u LEFT JOIN pull_transfer x ON x.id=u.transfer_id WHERE u.task_id=t.id "
+                + "AND u.status<>'FAILED' AND (x.id IS NULL OR (x.status IN ('DOWNLOADING','SOURCE_CHANGED') AND NOT x.publish_intent))))))");
+    }
+
+    public void releaseSchedulerCallbackWaits() {
+        update("UPDATE transfer_task t SET status='QUEUED',phase='PRECHECK_PASSED',attempts=0,next_run_at=now(),"
+                + "claim_id=NULL,claimed_at=NULL,updated_at=now(),version=version+1 WHERE t.status='WAITING_FEEDBACK' AND EXISTS "
+                + "(SELECT 1 FROM transfer_notification n WHERE n.task_id=t.id AND n.protocol=? AND n.stage='PRECHECK' "
+                + "AND n.result_status='WAITING_FEEDBACK')", LegacyXml.SCHEDULER_PROTOCOL);
+        update("UPDATE transfer_task t SET phase='COMPLETE',version=version+1 WHERE t.status IN ('SUCCEEDED','FAILED') AND t.phase='NOTIFYING' "
+                + "AND EXISTS (SELECT 1 FROM transfer_notification n WHERE n.task_id=t.id AND n.protocol=? AND n.stage='COMPLETE')",
+                LegacyXml.SCHEDULER_PROTOCOL);
+    }
+
     public List<Map<String, Object>> deliveries(String task) {
         return rows("SELECT u.source_path,u.status AS unit_status,u.error_type AS unit_error,t.id AS transfer_id,t.owner_task_id,t.source_version,t.version_basis,t.version_strength,t.status,t.acceptance_status,t.error_type,t.acceptance_reason,t.acceptance_category,t.acceptance_reminded_at,t.data_location,t.published_at,t.reconcile_attempts FROM pull_task_unit u LEFT JOIN pull_transfer t ON t.id=u.transfer_id WHERE u.task_id=? ORDER BY u.source_path", task);
     }
@@ -73,8 +96,9 @@ public class PullStore {
         for (Map<String, Object> u : units) {
             if (hasOwned && u.get("transfer_id") != null && !task.equals(u.get("owner_task_id"))) continue;
             if (!xml && "REJECTED".equals(u.get("acceptance_status"))) rejected = true;
-            if (u.get("transfer_id") == null) {
-                if ("FAILED".equals(u.get("unit_status"))) failed = true; else runnable = true;
+            if ("FAILED".equals(u.get("unit_status"))) failed = true;
+            else if (u.get("transfer_id") == null) {
+                runnable = true;
             } else if ("FAILED".equals(u.get("status")) || (xml ? "SOURCE_CHANGED".equals(u.get("status")) : "REJECTED".equals(u.get("acceptance_status")))) failed = true;
             else if ("PUBLISHING".equals(u.get("status")) && ((Number) u.get("reconcile_attempts")).intValue() >= TransferJpa.RECONCILE_LIMIT)
                 blockedPublication = true;

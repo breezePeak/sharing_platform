@@ -56,11 +56,10 @@ final class LegacyXml {
         field(xml, "result", reason == null ? "0" : "1");
         field(xml, "rejectrason", reason);
         String root = config.path("remoteRoot").asText();
-        boolean singleFile = "FILE".equals(config.path("unitType").asText());
         xml.append("<pullInfo><fileList>");
         for (var file : files) {
             String source = (String) file.get("source_path");
-            String path = singleFile ? source : (source.equals("/") ? "" : source) + "/" + file.get("relative_path");
+            String path = PullManifest.businessPath(config, source, (String) file.get("relative_path"));
             xml.append("<file>");
             field(xml, "path", path.substring(root.equals("/") ? 1 : root.length() + 1));
             field(xml, "sizeBytes", file.get("size_bytes").toString());

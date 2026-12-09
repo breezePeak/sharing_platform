@@ -38,6 +38,8 @@ namespace PushTest
         {
             CheckProductPaths();
             CheckCallbackDefaults();
+            CheckProductTypeDiscovery();
+            var manual = CheckNoticePreview();
             if (args.Length == 1)
             {
                 var original = PushRun.ReadNotice(args[0]);
@@ -47,10 +49,15 @@ namespace PushTest
             CheckRun(false, false).GetAwaiter().GetResult();
             CheckRun(true, false).GetAwaiter().GetResult();
             CheckRun(true, true).GetAwaiter().GetResult();
-            CheckRun(false, false, true).GetAwaiter().GetResult();
+            CheckRun(true, false, true).GetAwaiter().GetResult();
+            CheckRun(true, true, true).GetAwaiter().GetResult();
             CheckRun(true, false, false, true).GetAwaiter().GetResult();
+            var selected = CheckRepositorySelection().GetAwaiter().GetResult();
+            CheckRun(true, false, selectedNotice: selected).GetAwaiter().GetResult();
+            CheckRun(true, false, selectedNotice: CheckRepositoryPicker()).GetAwaiter().GetResult();
+            CheckRun(true, false, selectedNotice: manual).GetAwaiter().GetResult();
             CheckPullCallbacks().GetAwaiter().GetResult();
-            Console.WriteLine("PASS: push submission, pull manifests, matching completions, HTTP 204, rejection, replay and delivery paths.");
+            Console.WriteLine("PASS: caller-scoped product type dropdown, file-only XML from folder selection, single submission without polling, HTTP 204, rejection, callback timeout, replay and pull manifests.");
         }
 
         private static IEnumerable<Control> ControlsUnder(Control root)
@@ -59,6 +66,64 @@ namespace PushTest
             {
                 yield return child;
                 foreach (var descendant in ControlsUnder(child)) yield return descendant;
+            }
+        }
+
+        private static string CheckNoticePreview()
+        {
+            var previousContext = SynchronizationContext.Current;
+            var saved = Path.GetTempFileName();
+            try
+            {
+                using (var platform = new HttpListener())
+                using (var form = new PushForm())
+                {
+                    var address = new Uri("http://127.0.0.1:" + FreePort());
+                    platform.Prefixes.Add(address.AbsoluteUri);
+                    platform.Start();
+                    var responses = Task.Run(async () =>
+                    {
+                        foreach (var folder in new[] { "pending/product", "pending/replacement" })
+                        {
+                            var browse = await platform.GetContextAsync();
+                            Require(RepositoryRequestPath(browse) == folder && browse.Request.QueryString["recursive"] == "true",
+                                "The manually chosen local path must be sent as a recursive repository query.");
+                            Reply(browse, 200, new { routeVersion = "web-8", entries = new[] {
+                                new { path = folder + "/top.bin", type = "FILE" }, new { path = folder + "/sub", type = "DIRECTORY" },
+                                new { path = folder + "/sub/leaf.bin", type = "FILE" }, new { path = folder + "/empty", type = "DIRECTORY" } } });
+                        }
+                    });
+                    var controls = ControlsUnder(form).ToArray();
+                    var view = controls.OfType<Button>().Single(button => button.Text == "查看任务单 XML…");
+                    var products = controls.OfType<DataGridView>().Single();
+                    controls.OfType<TextBox>().Single(box => box.AccessibleName == "平台地址").Text = address.AbsoluteUri;
+                    controls.OfType<ComboBox>().Single(box => box.AccessibleName == "产品类别").Text = "P6D-01";
+                    controls.OfType<TextBox>().Single(box => box.AccessibleName == "本机源文件夹路径").Text = @"C:\share\source";
+                    form.AddLocalFolder(@"C:\share\source\pending\product");
+                    var manualTask = form.CurrentNotice(CancellationToken.None);
+                    var manual = manualTask.GetAwaiter().GetResult();
+                    Require(view.Enabled && form.CurrentNotice(CancellationToken.None) == manualTask, "Preview and submit must share the manual XML.");
+                    var xml = XDocument.Parse(manual);
+                    Require(xml.Descendants("routeVersion").Single().Value == "web-8" && xml.Descendants("productPath").Single().Value == "."
+                        && xml.Descendants("file").Select(file => file.Value).SequenceEqual(new[] { "pending/product/sub/leaf.bin", "pending/product/top.bin" }),
+                        "A local folder must produce a versioned file list with files only, including nested paths.");
+                    products.Rows[0].Cells[0].Value = "pending/replacement";
+                    var edited = form.CurrentNotice(CancellationToken.None).GetAwaiter().GetResult();
+                    Require(edited != manual && edited.Contains("<file>pending/replacement/sub/leaf.bin</file>"), "Editing must refresh the manual XML.");
+                    responses.GetAwaiter().GetResult();
+
+                    var imported = manual.Replace("<productList>", Environment.NewLine + "  <productList>");
+                    PushRun.SaveNotice(saved, imported);
+                    controls.OfType<TextBox>().Single(box => box.AccessibleName == "已选择的任务通知单").Text = saved;
+                    Require(view.Enabled && form.CurrentNotice(CancellationToken.None).GetAwaiter().GetResult() == imported,
+                        "Imported XML must be viewable with its original text.");
+                    return manual;
+                }
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+                File.Delete(saved);
             }
         }
 
@@ -83,11 +148,64 @@ namespace PushTest
                     address.Text = "http://localhost:8080";
                     Require(receive.Checked, "Returning to a local platform should restore the local default.");
                     receive.Checked = false;
-                    ControlsUnder(form).OfType<ComboBox>().Single().SelectedIndex = 1;
+                    ControlsUnder(form).OfType<ComboBox>().Single(box => box.AccessibleName == "联调模式").SelectedIndex = 1;
                     Require(ControlsUnder(form).OfType<Button>().Any(button => button.Text == "开始接收拉取回调"),
                         "Pull mode must expose a receiver-only start action.");
                     Require(ControlsUnder(form).OfType<TextBox>().Single(box => box.Text == PushRun.DefaultFeedback).Enabled,
                         "Pull callbacks must be enabled regardless of the push checkbox.");
+                }
+            }
+            finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
+        }
+
+        private static void CheckProductTypeDiscovery()
+        {
+            var previousContext = SynchronizationContext.Current;
+            try
+            {
+                using (var platform = new HttpListener())
+                using (var form = new PushForm())
+                {
+                    var address = new Uri("http://127.0.0.1:" + FreePort());
+                    platform.Prefixes.Add(address.AbsoluteUri);
+                    platform.Start();
+                    var responses = Task.Run(async () =>
+                    {
+                        foreach (var caller in new[] { "first", "second" })
+                        {
+                            var browse = await platform.GetContextAsync();
+                            Require(browse.Request.HttpMethod == "GET" && browse.Request.Url.AbsolutePath == "/api/transfers/push-product-types"
+                                && browse.Request.Headers["X-Caller-Id"] == caller, "Product types must be loaded for the current caller.");
+                            Reply(browse, 200, new { callerId = caller, productTypes = new[] {
+                                new { sourceCode = caller == "first" ? "P6D-01" : "P6D-02", endpointName = "测试连接", protocol = "FTP", targetPath = "/deliver" } } });
+                        }
+                    });
+                    var controls = ControlsUnder(form).ToArray();
+                    var types = controls.OfType<ComboBox>().Single(box => box.AccessibleName == "产品类别");
+                    var callerId = controls.OfType<TextBox>().Single(box => box.AccessibleName == "调用方（选填）");
+                    controls.OfType<TextBox>().Single(box => box.AccessibleName == "平台地址").Text = address.AbsoluteUri;
+                    callerId.Text = "first";
+                    Exception failure = null;
+                    form.Shown += async delegate
+                    {
+                        try
+                        {
+                            await WaitForPicker(() => types.Items.Contains("P6D-01"));
+                            types.SelectedIndex = 0;
+                            Require(types.Text == "P6D-01" && controls.OfType<Label>().Any(label => label.Text == "测试连接 · FTP · /deliver"),
+                                "The selected item must retain its source code and show its destination summary.");
+                            callerId.Text = "second";
+                            Require(types.Items.Count == 0 && types.Text.Length == 0, "Changing caller must clear the old choices.");
+                            controls.OfType<Button>().Single(button => button.AccessibleName == "刷新产品类别").PerformClick();
+                            await WaitForPicker(() => types.Items.Contains("P6D-02"));
+                        }
+                        catch (Exception error) { failure = error; }
+                        finally { form.Close(); }
+                    };
+                    form.ShowDialog();
+                    if (responses.IsFaulted) responses.GetAwaiter().GetResult();
+                    if (failure != null) throw failure;
+                    responses.GetAwaiter().GetResult();
                 }
             }
             finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
@@ -109,7 +227,9 @@ namespace PushTest
                 var run = new PullRun(log).Execute(ask, complete, Timeout.Infinite, stop.Token);
                 if (run.IsCompleted) await run;
                 await SendCallback(ask, "ordinary-push", "P6D-01", "<result>0</result>", 404);
-                await SendCallback(complete, "pull-one", "PULL", delivered, 404);
+                await SendCallback(complete, "pull-one", "PULL", delivered, 204);
+                await SendCallback(complete, "pull-one", "PULL", delivered.Replace("delivery/", "other/"), 409);
+                await SendCallback(ask, "pull-one", "PULL", rejected, 409);
                 await SendCallback(ask, "bad-list", "PULL", manifest.Replace("42", "-1"), 400);
                 await SendCallback(ask, "pull-one", "PULL", manifest, 204);
                 await SendCallback(ask, "pull-one", "PULL", manifest, 204);
@@ -135,7 +255,8 @@ namespace PushTest
                 "Nested product must use a relative path with forward slashes.");
             Require(PushForm.RelativeProductPath(@"D:\", @"D:\sample") == "sample", "Drive root must be supported.");
             Require(PushForm.RelativeProductPath(@"D:\data", @"D:\data\ product") == " product", "Folder names must be preserved.");
-            foreach (var path in new[] { @"C:\share\source", @"C:\share\source-other\sample", @"C:\share\source\..\outside" })
+            Require(PushForm.RelativeProductPath(@"C:\share\source", @"C:\share\source") == ".", "The source root itself must be selectable.");
+            foreach (var path in new[] { @"C:\share\source-other\sample", @"C:\share\source\..\outside" })
             {
                 try { PushForm.RelativeProductPath(@"C:\share\source", path); }
                 catch (ArgumentException) { continue; }
@@ -144,9 +265,129 @@ namespace PushTest
         }
 
         private const string ProductId = "e52ffd79-7c58-48c8-a6f5-a9334c0261de";
-        private const string Delivery = "target/P6D-01/test-record/" + ProductId;
+        private const string DeliveryRoot = "target/P6D-01/test-record/";
 
-        private static async Task CheckRun(bool ownReceiver, bool rejected, bool stalled = false, bool reused = false)
+        private static async Task<string> CheckRepositorySelection()
+        {
+            using (var platform = new HttpListener())
+            {
+                var address = new Uri("http://127.0.0.1:" + FreePort());
+                platform.Prefixes.Add(address.AbsoluteUri);
+                platform.Start();
+                var browse = PushRun.BrowseRepository(address, "native-test", "P6D-01", "目录/a & b", CancellationToken.None);
+                var request = await platform.GetContextAsync();
+                Require(request.Request.HttpMethod == "GET"
+                    && request.Request.Url.AbsolutePath == "/api/transfers/push-source-tree"
+                    && request.Request.QueryString["recursive"] == "false"
+                    && request.Request.QueryString["sourceCode"] == "P6D-01", "Wrong repository request route.");
+                Require(request.Request.Headers["X-Caller-Id"] == "native-test", "Wrong repository caller.");
+                Require(RepositoryRequestPath(request) == "目录/a & b", "Wrong repository path encoding.");
+                Reply(request, 200, new { routeVersion = "web-7", entries = new[] {
+                    new { path = "目录/a & b/文件.bin", type = "FILE", sizeBytes = 10 } } });
+                var tree = await browse;
+                var file = PushRun.Read(PushRun.Rows(tree, "entries").Single(), "path");
+                var notice = PushRun.CreateSelectedNotice("P6D-01", PushRun.Read(tree, "routeVersion"), new[] { file, "a/top.bin" });
+                var root = XDocument.Parse(notice).Root;
+                Require((string)root.Element("routeVersion") == "web-7", "Task has no route version.");
+                var product = root.Element("productList").Elements().Single();
+                Require((string)product.Element("productPath") == "." &&
+                    product.Element("fileList").Elements("file").Select(entry => entry.Value).SequenceEqual(new[] { "a/top.bin", file }),
+                    "Task must contain only the selected paths.");
+                var saved = Path.GetTempFileName();
+                try
+                {
+                    PushRun.SaveNotice(saved, notice);
+                    Require(PushRun.ReadNotice(saved) == notice, "Saved and imported XML must match the preview.");
+                    return PushRun.ReadNotice(saved);
+                }
+                finally { File.Delete(saved); }
+            }
+        }
+
+        private static string CheckRepositoryPicker()
+        {
+            var previousContext = SynchronizationContext.Current;
+            try
+            {
+                using (var platform = new HttpListener())
+                {
+                    const string folder = "目录 & a";
+                    var address = new Uri("http://127.0.0.1:" + FreePort());
+                    platform.Prefixes.Add(address.AbsoluteUri);
+                    platform.Start();
+                    var responses = Task.Run(async () =>
+                    {
+                        Reply(await platform.GetContextAsync(), 200, new { routeVersion = "web-7", entries = new[] {
+                            new { path = folder, type = "DIRECTORY" }, new { path = "top.bin", type = "FILE" },
+                            new { path = "unselected.bin", type = "FILE" } } });
+                        Reply(await platform.GetContextAsync(), 200, new { routeVersion = "web-7", entries = new[] {
+                            new { path = folder + "/sub", type = "DIRECTORY" }, new { path = folder + "/near.bin", type = "FILE" } } });
+                        var recursive = await platform.GetContextAsync();
+                        Require(RepositoryRequestPath(recursive) == folder && recursive.Request.QueryString["recursive"] == "true",
+                            "A checked folder must use the recursive repository API.");
+                        Reply(recursive, 503, new { code = "SOURCE_UNAVAILABLE" });
+                        recursive = await platform.GetContextAsync();
+                        Require(RepositoryRequestPath(recursive) == folder, "Retry must retain the selected folder.");
+                        Reply(recursive, 200, new { routeVersion = "web-7", entries = new[] {
+                            new { path = folder + "/near.bin", type = "FILE" }, new { path = folder + "/sub", type = "DIRECTORY" },
+                            new { path = folder + "/sub/deep.bin", type = "FILE" } } });
+                    });
+                    using (var picker = new RepositoryPicker(address, "native-test", "P6D-01"))
+                    {
+                        Exception failure = null;
+                        picker.Shown += async delegate
+                        {
+                            try
+                            {
+                                var tree = ControlsUnder(picker).OfType<TreeView>().Single();
+                                var generate = ControlsUnder(picker).OfType<Button>().Single(button => button.Text == "生成任务单");
+                                var status = ControlsUnder(picker).OfType<Label>().Single();
+                                var root = tree.Nodes[0];
+                                await WaitForPicker(() => root.Nodes.ContainsKey(folder));
+                                var dir = root.Nodes[folder];
+                                dir.Expand();
+                                await WaitForPicker(() => dir.Nodes.ContainsKey(folder + "/sub"));
+                                dir.Checked = true;
+                                dir.Nodes[folder + "/sub"].Checked = true;
+                                dir.Nodes[folder + "/near.bin"].Checked = true;
+                                root.Nodes["top.bin"].Checked = true;
+                                Require(generate.Enabled, "The selected files and folders must enable task generation.");
+                                generate.PerformClick();
+                                await WaitForPicker(() => generate.Enabled && status.Text.Contains("SOURCE_UNAVAILABLE"));
+                                Require(picker.Notice == null, "A failed folder scan must not produce a partial task.");
+                                generate.PerformClick();
+                                await WaitForPicker(() => picker.Notice != null);
+                            }
+                            catch (Exception error) { failure = error; picker.Close(); }
+                        };
+                        var result = picker.ShowDialog();
+                        if (responses.IsFaulted) responses.GetAwaiter().GetResult();
+                        if (failure != null) throw failure;
+                        Require(result == DialogResult.OK && picker.FileCount == 3, "Expected three unique files from the picker.");
+                        responses.GetAwaiter().GetResult();
+                        var paths = XDocument.Parse(picker.Notice).Descendants("file").Select(entry => entry.Value);
+                        Require(paths.SequenceEqual(new[] { "top.bin", folder + "/near.bin", folder + "/sub/deep.bin" }),
+                            "The task must include nested files once and preserve their relative paths.");
+                        return picker.Notice;
+                    }
+                }
+            }
+            finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
+        }
+
+        private static async Task WaitForPicker(Func<bool> ready)
+        {
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                while (!ready()) await Task.Delay(20, timeout.Token);
+        }
+
+        private static string RepositoryRequestPath(HttpListenerContext request)
+        {
+            var encoded = request.Request.Url.Query.TrimStart('?').Split('&').Single(field => field.StartsWith("path=", StringComparison.Ordinal));
+            return Uri.UnescapeDataString(encoded.Substring("path=".Length));
+        }
+
+        private static async Task CheckRun(bool ownReceiver, bool rejected, bool missingCallback = false, bool reused = false, string selectedNotice = null)
         {
             using (var platform = new HttpListener())
             {
@@ -160,33 +401,38 @@ namespace PushTest
                 var log = new Log();
                 var product = new XElement("product", new XElement("productId", ProductId),
                     new XElement("productName", "样例产品&名称"), new XElement("productPath", "source-p1"));
-                var request = PushRun.CreateNotice("P6D-01", new[] { product, product });
-                var test = SimulatePlatform(platform, request, ask, complete, rejected, stalled, reused, callerId);
+                var request = selectedNotice ?? PushRun.CreateNotice("P6D-01", new[] { product, product });
+                var test = SimulatePlatform(platform, request, ask, complete, rejected, missingCallback, reused, callerId);
                 try
                 {
-                    await new PushRun(request, log).Execute(address, callerId, ask, complete, 12, CancellationToken.None);
-                    Require(!rejected && !stalled, "Expected the unsuccessful task to be reported.");
+                    await new PushRun(request, log).Execute(address, callerId, ask, complete, missingCallback ? 3 : 12, CancellationToken.None);
+                    Require(!missingCallback, "Expected a callback timeout.");
                 }
                 catch (InvalidOperationException error)
                 {
-                    Require(rejected && error.Message.Contains("PRECHECK_FAILED") ||
-                        stalled && error.Message.Contains("文件预检已通过") && error.Message.Contains("尚未上传"), error.ToString());
+                    var callback = rejected ? "doAsk" : "doComplete";
+                    Require(missingCallback && error.Message.Contains("等待超时，未收到 " + callback), error.ToString());
                 }
                 await test;
-                if (!rejected && !stalled)
+                var unexpected = platform.GetContextAsync();
+                Require(await Task.WhenAny(unexpected, Task.Delay(75)) != unexpected, "Only one request to the platform is allowed.");
+                if (!ownReceiver)
+                    Require(log.Last().Contains("由配置的接收方签收回调"), "No submission confirmation.");
+                else if (!rejected && !missingCallback)
                 {
-                    Require(log.Any(message => message.Contains("SUCCEEDED / NOTIFYING")), "No intermediate notification state.");
-                    Require(log.Any(message => message.Contains(Delivery)), "No delivery path.");
+                    Require(log.Any(message => message.Contains(DeliveryRoot)), "No delivery path.");
                     Require(log.Last().Contains("推送成功"), "No successful completion.");
                 }
-                if (ownReceiver && !reused)
-                    Require(log.Count(message => message.Contains("收到回调")) == (rejected ? 1 : 2), "Missing callback.");
-                if (reused) Require(log.Any(message => message.Contains("查询原任务")), "Missing replay status.");
+                if (rejected && !missingCallback)
+                    Require(log.Any(message => message.Contains("预检被拒 / 预检结果")), "No rejection reason.");
+                if (ownReceiver && !missingCallback)
+                    Require(log.Count(message => message.Contains("收到回调")) == (rejected || reused ? 1 : 2), "Missing callback.");
+                if (reused) Require(log.Any(message => message.Contains("任务已存在")), "Missing replay status.");
             }
         }
 
         private static async Task SimulatePlatform(HttpListener platform, string request, Uri ask, Uri complete, bool rejected,
-            bool stalled, bool reused, string callerId)
+            bool missingCallback, bool reused, string callerId)
         {
             var submit = await platform.GetContextAsync();
             Require((submit.Request.Headers["X-Caller-Id"] ?? "") == callerId && submit.Request.Headers["Authorization"] == null,
@@ -199,49 +445,30 @@ namespace PushTest
             var root = XDocument.Parse(payload).Root;
             var taskId = (string)root.Element("taskId");
             Require(taskId.StartsWith("push-test-") && (string)root.Element("type") == "P6D-01", "Wrong task fields.");
-            Require(root.Elements().Select(element => element.Name.LocalName)
-                .SequenceEqual(new[] { "taskId", "type", "fileCount", "createTime", "productList" }), "Unexpected task fields.");
-            Require((string)root.Element("fileCount") == "2" &&
-                root.Element("productList").Elements("product").Count() == 2, "Wrong package count.");
+            var selected = root.Element("routeVersion") != null;
+            var productCount = selected ? 1 : 2;
+            var expectedFields = selected ? new[] { "taskId", "type", "fileCount", "createTime", "routeVersion", "productList" }
+                : new[] { "taskId", "type", "fileCount", "createTime", "productList" };
+            Require(root.Elements().Select(element => element.Name.LocalName).SequenceEqual(expectedFields), "Unexpected task fields.");
+            var products = root.Element("productList").Elements("product").ToArray();
+            Require((int)root.Element("fileCount") == productCount && products.Length == productCount, "Wrong package count.");
+            var productId = (string)products[0].Element("productId");
             submit.Response.StatusCode = reused ? 200 : 202;
             submit.Response.RedirectLocation = "/api/transfers/tasks/test-record";
             submit.Response.Close();
 
-            var precheck = new { id = "precheck-id", stage = "PRECHECK", status = "ACKED" };
-            var check = await platform.GetContextAsync();
-            Require(check.Request.Url.AbsolutePath == "/api/transfers/tasks/test-record", "Wrong status API.");
-            if (stalled)
-            {
-                Reply(check, 200, new { executionStatus = "WAITING_FEEDBACK", phase = "PRECHECK", uploadedBytes = 0, totalBytes = 1,
-                    notifications = new[] { new { id = "precheck-id", stage = "PRECHECK", status = "NEEDS_ATTENTION" } } });
-                return;
-            }
-            if (ask != null && !reused)
+            if (ask == null || (missingCallback && rejected)) return;
+            if (!reused)
             {
                 var feedback = "<result>" + (rejected ? "1" : "0") + "</result><rejectrason>预检结果</rejectrason>";
                 await SendCallback(ask, taskId, "wrong-type", feedback, 404);
                 await SendCallback(ask, taskId, "P6D-01", feedback, 204);
             }
-            if (rejected)
-            {
-                Reply(check, 200, new { executionStatus = "REJECTED", phase = "PRECHECK", errorType = "PRECHECK_FAILED", notifications = new[] { precheck } });
-                return;
-            }
-            Reply(check, 200, new { executionStatus = "RUNNING", phase = "TRANSFERRING", uploadedBytes = 1, totalBytes = 2, notifications = new[] { precheck } });
-            var notifying = await platform.GetContextAsync();
-            if (complete != null && !reused)
-            {
-                var product = "<product><productId>" + ProductId + "</productId><productName>样例产品</productName><productPath>"
-                    + Delivery + "</productPath><status>0</status><reason></reason></product>";
-                await SendCallback(complete, taskId, "P6D-01", "<status>0</status><ProductList>" + product + "</ProductList>", 400);
-                await SendCallback(complete, taskId, "P6D-01", "<status>0</status><ProductList>" + product + product + "</ProductList>", 204);
-            }
-            Reply(notifying, 200, new { executionStatus = "SUCCEEDED", phase = "NOTIFYING", notifications = new[] {
-                precheck, new { id = "complete-id", stage = "COMPLETE", status = "SENDING" } } });
-            Reply(await platform.GetContextAsync(), 200, new { executionStatus = "SUCCEEDED", phase = "COMPLETE", taskRecordId = "test-record",
-                callerId = "caller", canonicalRequest = "{\"sourceCode\":\"P6D-01\",\"targetPath\":\"target\"}",
-                products = new[] { new { product_id = ProductId } },
-                notifications = new[] { precheck, new { id = "complete-id", stage = "COMPLETE", status = "ACKED" } } });
+            if (rejected || missingCallback) return;
+            var product = "<product><productId>" + productId + "</productId><productName>样例产品</productName><productPath>"
+                + DeliveryRoot + productId + "</productPath></product>";
+            await SendCallback(complete, taskId, "P6D-01", "<status>0</status><ProductList>"
+                + (selected ? product : product + product) + "</ProductList>", 204);
         }
 
         private static async Task SendCallback(Uri callback, string taskId, string type, string fields, int status)

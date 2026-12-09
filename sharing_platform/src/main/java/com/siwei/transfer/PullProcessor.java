@@ -7,6 +7,7 @@ import com.siwei.protocol.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -20,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 @ConditionalOnProperty(name = "platform.pulls.enabled", havingValue = "true", matchIfMissing = true)
 public class PullProcessor implements TaskProcessor {
+    private static final String PRECHECK_FAILED = "PRECHECK_FAILED";
     private final PullStore db;
     private final TransferJpa outbox;
     private final ObjectMapper json;
@@ -48,8 +50,14 @@ public class PullProcessor implements TaskProcessor {
         String listener = (String) record.get("listener_id");
         String claim = (String) record.get("claim_id");
         if (claim == null || !claim.equals(task.claimId)) throw new IllegalStateException("TASK_NOT_CLAIMED");
-        boolean approved = !task.schedulerPull || precheckAcknowledged(task.taskRecordId);
+        boolean retired = "HASH".equals(config.path("validation").asText()) && !PullManifest.active(config);
+        if (retired) {
+            retireLegacyHash(task.taskRecordId, claim);
+            record.put("pull_scan_complete", true);
+        }
+        boolean approved = !task.schedulerPull || precheckPassed(task.taskRecordId);
         List<Map<String, Object>> units = db.rows("SELECT * FROM pull_task_unit WHERE task_id=? ORDER BY source_path", task.taskRecordId);
+        if (retired && units.isEmpty()) return new Result("FAILED", "COMPLETE", PullManifest.CUTOVER, PullManifest.CUTOVER);
         if (Boolean.TRUE.equals(record.get("read_only_recheck"))) {
             for (var unit : units) {
                 String id = (String) unit.get("transfer_id");
@@ -75,7 +83,13 @@ public class PullProcessor implements TaskProcessor {
         if (workNeeded) try (RemoteFileClient remote = needsRemote
                 ? clients.connect(config.path("routeManaged").asBoolean() ? endpoint.forPullRoute(root) : endpoint) : null) {
             if (!(Boolean) record.get("pull_scan_complete")) {
-                List<String> paths = discover(remote, scope, config);
+                List<String> paths;
+                try {
+                    paths = discover(remote, scope, config);
+                } catch (InvalidSource error) {
+                    if (!"HASH_SOURCE_REQUIRES_DIRECTORY".equals(error.getMessage())) throw error;
+                    return new Result("FAILED", "COMPLETE", error.getMessage(), "哈希校验需要监听目录，请将来源路径改为目录。");
+                }
                 if (paths == null) return waiting();
                 tx.executeWithoutResult(status -> {
                     for (String path : paths) db.update("INSERT INTO pull_task_unit(task_id,source_path) VALUES (?,?) ON CONFLICT DO NOTHING", task.taskRecordId, path);
@@ -85,7 +99,10 @@ public class PullProcessor implements TaskProcessor {
             }
             for (var unit : units) {
                 String path = (String) unit.get("source_path");
-                if ("FAILED".equals(unit.get("status"))) continue;
+                if ("FAILED".equals(unit.get("status"))) {
+                    if (!approved) return waiting();
+                    continue;
+                }
                 String transfer = (String) unit.get("transfer_id");
                 if (transfer != null) {
                     var delivery = transfer(transfer);
@@ -107,7 +124,7 @@ public class PullProcessor implements TaskProcessor {
                         continue;
                     } catch (IOException | IllegalArgumentException error) {
                         candidateError(task.endpointId, path, config, started, reason(error));
-                        unitFailure(task, path, error);
+                        if (unitFailure(task, path, error) && !approved) return waiting();
                         continue;
                     }
                 }
@@ -132,33 +149,46 @@ public class PullProcessor implements TaskProcessor {
             var row = db.one("SELECT status,claim_id,pull_config,pull_scan_complete FROM transfer_task WHERE id=? FOR UPDATE", id);
             if (!"RUNNING".equals(row.get("status")) || !claim.equals(row.get("claim_id"))) return;
             JsonNode config = parseConfig((String) row.get("pull_config"));
+            boolean retired = "HASH".equals(config.path("validation").asText()) && !PullManifest.active(config);
+            boolean prechecked = precheckPassed(id)
+                    || (retired && !db.rows("SELECT id FROM transfer_notification WHERE task_id=? AND stage='PRECHECK'", id).isEmpty());
             boolean fatal = "FAILED".equals(result.status);
-            if (fatal) {
+            if (fatal && prechecked) {
                 failUnstartedDeliveries(id, claim, result.errorType);
                 db.update("UPDATE pull_task_unit SET status='FAILED',error_type=? WHERE task_id=? AND transfer_id IS NULL", result.errorType, id);
                 db.update("UPDATE transfer_task SET pull_scan_complete=true WHERE id=?", id);
             }
             var units = db.deliveries(id);
             var owned = units.stream().filter(u -> id.equals(u.get("owner_task_id"))).collect(java.util.stream.Collectors.toList());
-            if (!precheckAcknowledged(id)) {
-                boolean frozen = (fatal || Boolean.TRUE.equals(row.get("pull_scan_complete"))) && units.stream()
-                        .allMatch(u -> u.get("transfer_id") != null || "FAILED".equals(u.get("unit_status")));
+            if (!prechecked) {
+                String reason = null;
+                if (retired) reason = PullManifest.CUTOVER;
+                else if (fatal) reason = Objects.toString(result.errorDetail, Objects.toString(result.errorType, PRECHECK_FAILED));
+                else reason = units.stream().filter(u -> "FAILED".equals(u.get("unit_status")))
+                            .map(u -> Objects.toString(u.get("unit_error"), "UNIT_FAILED")).findFirst().orElse(null);
+                if (reason != null) {
+                    failUnstartedDeliveries(id, claim, PRECHECK_FAILED);
+                    db.update("UPDATE pull_task_unit SET status='FAILED',error_type=coalesce(error_type,?) WHERE task_id=? AND transfer_id IS NULL", PRECHECK_FAILED, id);
+                    if (outbox.finishTask(id, claim, new Result("FAILED", "PRECHECK", PRECHECK_FAILED, reason), true) == 1)
+                        schedulerNotification(id, "PRECHECK", "FAILED", config.path("xmlFeedbackUrl").asText(),
+                                LegacyXml.pullPrecheck(task, config, List.of(), reason));
+                    return;
+                }
+                boolean frozen = Boolean.TRUE.equals(row.get("pull_scan_complete")) && units.stream()
+                        .allMatch(u -> u.get("transfer_id") != null);
                 if (!frozen) {
                     db.update("UPDATE transfer_task SET status='WAITING_SOURCE',phase='WAITING_SOURCE',next_run_at=now()+(? * interval '1 second'),"
                             + "claim_id=NULL,claimed_at=NULL,attempts=0,updated_at=now(),version=version+1 WHERE id=? AND claim_id=?",
                             config.path("observationSeconds").asInt(), id, claim);
                     return;
                 }
-                boolean rejected = fatal || (owned.isEmpty() && units.stream().anyMatch(u -> "FAILED".equals(u.get("unit_status"))));
-                if (!owned.isEmpty() || rejected) {
-                    String next = rejected ? "REJECTED" : "WAITING_FEEDBACK";
-                    String reason = rejected ? (fatal ? result.errorType : "UNIT_FAILED") : null;
+                if (!owned.isEmpty()) {
                     var files = db.rows("SELECT t.source_path,f.relative_path,f.size_bytes,f.expected_hash FROM pull_task_unit u "
                             + "JOIN pull_transfer t ON t.id=u.transfer_id JOIN pull_file f ON f.transfer_id=t.id "
                             + "WHERE u.task_id=? AND t.owner_task_id=? ORDER BY t.source_path,f.relative_path", id, id);
-                    String payload = LegacyXml.pullPrecheck(task, config, files, reason);
-                    if (outbox.finishTask(id, claim, new Result(next, next, reason, reason)) == 1)
-                        schedulerNotification(id, "PRECHECK", next, config.path("xmlFeedbackUrl").asText(), payload);
+                    String payload = LegacyXml.pullPrecheck(task, config, files, null);
+                    if (outbox.finishTask(id, claim, new Result("WAITING_FEEDBACK", "PRECHECK", null, null), true) == 1)
+                        schedulerNotification(id, "PRECHECK", "WAITING_FEEDBACK", config.path("xmlFeedbackUrl").asText(), payload);
                     return;
                 }
                 db.aggregate(id, claim, config.path("observationSeconds").asInt());
@@ -168,18 +198,35 @@ public class PullProcessor implements TaskProcessor {
             String state = (String) db.one("SELECT status FROM transfer_task WHERE id=?", id).get("status");
             if ("SUCCEEDED".equals(state) || "FAILED".equals(state)) {
                 String payload = LegacyXml.pullComplete(task, config, owned, state);
-                if (schedulerNotification(id, "COMPLETE", state, config.path("xmlCompletionUrl").asText(), payload) == 1)
-                    db.update("UPDATE transfer_task SET phase='NOTIFYING' WHERE id=?", id);
+                schedulerNotification(id, "COMPLETE", state, config.path("xmlCompletionUrl").asText(), payload);
+                db.update("UPDATE transfer_task SET phase='COMPLETE' WHERE id=?", id);
             }
         });
     }
 
-    private boolean precheckAcknowledged(String task) {
-        return !db.rows("SELECT id FROM transfer_notification WHERE task_id=? AND stage='PRECHECK' AND status='ACKED' AND result_status='WAITING_FEEDBACK'", task).isEmpty();
+    private void retireLegacyHash(String task, String claim) {
+        tx.executeWithoutResult(status -> {
+            if (db.update("UPDATE transfer_task SET pull_scan_complete=true WHERE id=? AND claim_id=?", task, claim) != 1)
+                throw new IllegalStateException("TASK_NOT_CLAIMED");
+            db.update("UPDATE pull_task_unit u SET status='FAILED',error_type=? WHERE task_id=? AND (transfer_id IS NULL "
+                    + "OR EXISTS (SELECT 1 FROM pull_transfer t WHERE t.id=u.transfer_id AND t.status IN ('DOWNLOADING','SOURCE_CHANGED') AND NOT t.publish_intent))",
+                    PullManifest.CUTOVER, task);
+            for (var transfer : db.rows("SELECT id FROM pull_transfer WHERE owner_task_id=? AND status='DOWNLOADING' AND NOT publish_intent ORDER BY id", task)) {
+                String id = (String) transfer.get("id");
+                if (db.update("UPDATE pull_transfer SET status='FAILED',error_type=?,claim_id=NULL,claimed_at=NULL,current_file=NULL "
+                        + "WHERE id=? AND status='DOWNLOADING' AND NOT publish_intent", PullManifest.CUTOVER, id) == 1)
+                    notification(id, null, PullManifest.CUTOVER);
+            }
+        });
     }
 
-    private int schedulerNotification(String task, String stage, String result, String url, String payload) {
-        return outbox.insertNotification(UUID.randomUUID().toString(), task, stage, result, LegacyXml.SCHEDULER_PROTOCOL, url, payload, TaskWorker.sha256(payload));
+    private boolean precheckPassed(String task) {
+        return !db.rows("SELECT id FROM transfer_notification WHERE task_id=? AND stage='PRECHECK' AND protocol=? AND result_status='WAITING_FEEDBACK'",
+                task, LegacyXml.SCHEDULER_PROTOCOL).isEmpty();
+    }
+
+    private void schedulerNotification(String task, String stage, String result, String url, String payload) {
+        outbox.insertNotification(UUID.randomUUID().toString(), task, stage, result, LegacyXml.SCHEDULER_PROTOCOL, url, payload, TaskWorker.sha256(payload));
     }
 
     void failUnstartedDeliveries(String task, String claim, String reason) {
@@ -188,7 +235,7 @@ public class PullProcessor implements TaskProcessor {
                 String id = (String) delivery.get("id");
                 if (db.update("UPDATE pull_transfer SET status='FAILED',error_type=? WHERE id=? AND status='DOWNLOADING' AND claim_id IS NULL "
                                 + "AND EXISTS (SELECT 1 FROM transfer_task WHERE id=? AND claim_id=?)",
-                        reason, id, task, claim) == 1) notification(id, false, reason);
+                        reason, id, task, claim) == 1) notification(id, null, reason);
             }
         });
     }
@@ -196,8 +243,16 @@ public class PullProcessor implements TaskProcessor {
 
     List<String> discover(RemoteFileClient remote, String scope, JsonNode config) throws IOException {
         String root = config.path("remoteRoot").asText();
-        if (!exists(remote, scope, root)) return null;
         int depth = config.path("scanDepth").asInt();
+        if (!PullManifest.active(config) && depth == 0 && isControl(scope.substring(scope.lastIndexOf('/') + 1), config)) return List.of();
+        if (!exists(remote, scope, root)) return null;
+        if (PullManifest.active(config)) {
+            if (!remote.lstat(scope).directory) throw new InvalidSource("HASH_SOURCE_REQUIRES_DIRECTORY");
+            List<String> manifests = new ArrayList<>();
+            discoverManifests(remote, scope, depth == PullSettings.RECURSIVE_SCAN ? 33 : Math.max(1, depth), manifests, new int[1]);
+            Collections.sort(manifests);
+            return manifests;
+        }
         if (depth == 0) return List.of(scope);
         boolean recursive = depth == PullSettings.RECURSIVE_SCAN;
         if (recursive && !scope.equals(root)) {
@@ -210,12 +265,30 @@ public class PullProcessor implements TaskProcessor {
         Collections.sort(result);
         return result;
     }
+
+    private void discoverManifests(RemoteFileClient remote, String directory, int depth, List<String> manifests, int[] visited) throws IOException {
+        for (RemoteFileClient.Entry entry : remote.list(directory)) {
+            String path = child(directory, entry.name);
+            if (++visited[0] > 100000 || path.length() > 1000) throw new InvalidSource("SCAN_TOO_LARGE");
+            if (entry.link) continue;
+            if (entry.directory && depth > 1) {
+                safeName(entry.name);
+                discoverManifests(remote, path, depth - 1, manifests, visited);
+            } else if (entry.regular && PullManifest.readyName(entry.name)) {
+                manifests.add(path);
+                if (manifests.size() > 10000) throw new InvalidSource("TOO_MANY_UNITS");
+            }
+        }
+    }
+
+    private static String child(String parent, String name) { return (parent.equals("/") ? "" : parent) + "/" + name; }
     private void discoverAt(RemoteFileClient remote, String root, int depth, boolean recursive, JsonNode config,
                             List<String> found, int[] visited) throws IOException {
         for (RemoteFileClient.Entry entry : remote.list(root)) {
-            safeName(entry.name); ordinary(entry);
             String path = root.equals("/") ? root + entry.name : root + "/" + entry.name;
             if (++visited[0] > 100000 || path.length() > 1000) throw new InvalidSource("SCAN_TOO_LARGE");
+            if (!entry.directory && PullManifest.controlName(entry.name)) continue;
+            safeName(entry.name); ordinary(entry);
             if (entry.directory && (recursive || depth > 1)) {
                 if (depth == 1) throw new InvalidSource("SOURCE_TOO_DEEP");
                 discoverAt(remote, path, depth - 1, recursive, config, found, visited);
@@ -232,6 +305,7 @@ public class PullProcessor implements TaskProcessor {
     }
 
     ObjectNode observe(RemoteFileClient remote, String path, JsonNode config) throws IOException {
+        if (PullManifest.active(config)) return observeManifest(remote, path, config);
         if (!exists(remote, path, config.path("remoteRoot").asText())) throw new NotReady("SOURCE_MISSING");
         boolean file = config.path("unitType").asText().equals("FILE");
         RemoteFileClient.Entry root = remote.lstat(path); ordinary(root);
@@ -292,12 +366,76 @@ public class PullProcessor implements TaskProcessor {
         if (reason != null) observed.put("reason", reason);
         return observed;
     }
+
+    private ObjectNode observeManifest(RemoteFileClient remote, String path, JsonNode config) throws IOException {
+        String root = config.path("remoteRoot").asText();
+        if (!PullManifest.readyName(path)) throw new InvalidSource("INVALID_READY_NAME");
+        safeName(path.substring(path.lastIndexOf('/') + 1));
+        if (!exists(remote, path, root)) throw new NotReady("READY_MISSING");
+        var marker = remote.lstat(path);
+        ordinary(marker);
+        if (!marker.regular || marker.size != 0) throw new NotReady("READY_NOT_EMPTY");
+        String manifestPath = PullManifest.manifestPath(path);
+        if (!exists(remote, manifestPath, root)) throw new NotReady("MANIFEST_MISSING");
+        byte[] bytes = controlBytes(remote, manifestPath);
+        if (bytes.length == 0) throw new InvalidSource("INVALID_MANIFEST");
+        PullManifest manifest = PullManifest.parse(json, manifestPath, bytes);
+        if (manifest.files.isEmpty()) throw new InvalidSource("EMPTY_MANIFEST");
+        ObjectNode observed = json.createObjectNode();
+        ArrayNode files = observed.putArray("files"), directories = observed.putArray("directories");
+        Set<String> dirs = new TreeSet<>(), folded = new HashSet<>();
+        Map<String, Map<String, RemoteFileClient.Entry>> listings = new HashMap<>();
+        int visited = 0;
+        boolean ready = true;
+        for (var expected : new TreeMap<>(manifest.files).entrySet()) {
+            String relative = expected.getKey();
+            safeRelative(relative);
+            String[] parts = relative.split("/");
+            if (parts.length > 33 || PullManifest.controlName(parts[parts.length - 1])) throw new InvalidSource("INVALID_SOURCE_PATH");
+            String directory = path.substring(0, Math.max(1, path.lastIndexOf('/')));
+            if (child(directory, relative).length() > 1000) throw new InvalidSource("INVALID_SOURCE_PATH");
+            String prefix = "";
+            for (int i = 0; i < parts.length; i++) {
+                var listing = listings.get(directory);
+                if (listing == null) {
+                    listing = new HashMap<>();
+                    for (var entry : remote.list(directory)) {
+                        if (++visited > 100000) throw new InvalidSource("SOURCE_TOO_LARGE");
+                        listing.put(entry.name, entry);
+                    }
+                    listings.put(directory, listing);
+                }
+                var entry = listing.get(parts[i]);
+                if (entry == null) throw new NotReady("MANIFEST_FILE_MISSING");
+                ordinary(entry);
+                directory = child(directory, parts[i]);
+                prefix = prefix.isEmpty() ? parts[i] : prefix + "/" + parts[i];
+                if (i < parts.length - 1) {
+                    if (!entry.directory) throw new InvalidSource("INVALID_SOURCE_PATH");
+                    if (dirs.add(prefix) && !folded.add(prefix.toLowerCase(Locale.ROOT))) throw new InvalidSource("CASE_COLLISION");
+                } else {
+                    if (!folded.add(relative.toLowerCase(Locale.ROOT))) throw new InvalidSource("CASE_COLLISION");
+                    addFile(files, relative, remote.lstat(directory));
+                    ObjectNode file = (ObjectNode) files.get(files.size() - 1);
+                    file.put("expectedHash", expected.getValue());
+                    ready &= !file.path("notReady").asBoolean();
+                }
+                if (dirs.size() + files.size() > 100000) throw new InvalidSource("SOURCE_TOO_LARGE");
+            }
+        }
+        dirs.forEach(directories::add);
+        observed.put("manifestSha256", hex(sha().digest(bytes))).put("upstreamVersion", manifest.version);
+        observed.put("ready", ready).put("controlFiles", 2).put("controlBytes", bytes.length);
+        if (!ready) observed.put("reason", "EMPTY_OR_TEMPORARY_FILE");
+        return observed;
+    }
     private void scanTree(RemoteFileClient remote, String root, String relative, JsonNode config,
                           ArrayNode files, ArrayNode dirs, int depth) throws IOException {
         if (depth > 32) throw new InvalidSource("SOURCE_TOO_DEEP");
         List<RemoteFileClient.Entry> entries = remote.list(root);
         entries.sort(Comparator.comparing(e -> e.name));
         for (RemoteFileClient.Entry entry : entries) {
+            if (!entry.directory && PullManifest.controlName(entry.name)) continue;
             safeName(entry.name); ordinary(entry);
             if (relative.isEmpty() && isControl(entry.name, config)) continue;
             String name = relative.isEmpty() ? entry.name : relative + "/" + entry.name;
@@ -406,7 +544,10 @@ public class PullProcessor implements TaskProcessor {
     }
 
     boolean needsTransfer(String current) {
-        return current == null || "SOURCE_CHANGED".equals(transfer(current).get("status"));
+        if (current == null) return true;
+        var delivery = transfer(current);
+        return "SOURCE_CHANGED".equals(delivery.get("status"))
+                || ("FAILED".equals(delivery.get("status")) && PRECHECK_FAILED.equals(delivery.get("error_type")));
     }
 
     String create(String task, String endpoint, String path, JsonNode config, ObjectNode observation, Version version, String previous) {
@@ -423,8 +564,12 @@ public class PullProcessor implements TaskProcessor {
         db.update("INSERT INTO pull_task_transfer(task_id,transfer_id) VALUES (?,?) ON CONFLICT DO NOTHING", task, transfer);
         db.update("UPDATE pull_task_unit SET transfer_id=?,status='LINKED',error_type=NULL WHERE task_id=? AND source_path=?", transfer, task, path);
     }
-    private static String rule(JsonNode c) { return c.path("unitType").asText() + "\n" + c.path("filePattern").asText() + "\n" + c.path("manifestName").asText() + "\n" + c.path("readyName").asText(); }
+    private static String rule(JsonNode c) {
+        if (PullManifest.active(c)) return versionRule(c);
+        return c.path("unitType").asText() + "\n" + c.path("filePattern").asText() + "\n" + c.path("manifestName").asText() + "\n" + c.path("readyName").asText();
+    }
     static String versionRule(JsonNode c) {
+        if (PullManifest.active(c)) return "MANIFEST_OK_MARKER";
         return c.path("unitType").asText() + "\n" + c.path("manifestName").asText() + "\n" + c.path("readyName").asText();
     }
     static String candidateKey(String endpoint, String path, JsonNode config) {
@@ -446,7 +591,7 @@ public class PullProcessor implements TaskProcessor {
             var delivery = transfer(id);
             boolean xmlDelivery = Boolean.TRUE.equals(delivery.get("xml_flow"));
             if ((task.schedulerPull || xmlDelivery) && !task.taskRecordId.equals(delivery.get("owner_task_id"))) return false;
-            if (xmlDelivery && !precheckAcknowledged(task.taskRecordId)) return false;
+            if (xmlDelivery && !precheckPassed(task.taskRecordId)) return false;
             long active = ((Number) db.one("SELECT count(*) AS n FROM pull_transfer WHERE endpoint_id=? AND claim_id IS NOT NULL AND claimed_at>now()-interval '5 minutes'", task.endpointId).get("n")).longValue();
             if (active >= concurrency) return false;
             return db.update("UPDATE pull_transfer SET claim_id=?,claimed_at=now(),attempts=attempts+1 WHERE id=? "
@@ -461,28 +606,29 @@ public class PullProcessor implements TaskProcessor {
             JsonNode observation = json.readTree((String) transfer.get("observation"));
             Path root = ControlledPaths.localDirectory(config.path("localRoot").asText());
             Path pending = root.resolve("pending").resolve(id);
-            if (readOnly) {
-                Path marker = pending.resolve(".sharing-complete");
-                ControlledPaths.localDirectory(pending.toString());
-                verifyMarker(marker, completionMarker(id, observation));
-                verifyLocal(id, pending, observation);
-            } else {
+            boolean intent = Boolean.TRUE.equals(transfer.get("publish_intent"));
+            String marker = intent ? publishedMarker(transfer, pending, observation) : null;
+            if (marker == null) {
+                if (readOnly) throw new IOException("PUBLICATION_MARKER_MISSING");
+                marker = DeliveryManifest.markerName((String) transfer.get("owner_external_id"));
+                checkControlNames(observation, marker);
                 Path temporary = directory(directory(root, "tmp"), id);
                 directory(root, "pending");
-                if (!(Boolean) transfer.get("publish_intent")) {
-                    if (!observe(remote, (String) transfer.get("source_path"), config).toString().equals(observation.toString())) throw new Changed();
+                if (!intent) {
+                    verifyObservation(remote, (String) transfer.get("source_path"), config, observation);
                     download(remote, transfer, config, observation, temporary, claim);
-                    if (!observe(remote, (String) transfer.get("source_path"), config).toString().equals(observation.toString())) throw new Changed();
+                    verifyObservation(remote, (String) transfer.get("source_path"), config, observation);
                     if (db.update("UPDATE pull_transfer SET publish_intent=true,status='PUBLISHING' WHERE id=? AND claim_id=?", id, claim) != 1)
                         throw new IllegalStateException("DELIVERY_CLAIM_LOST");
                 }
-                publish(id, temporary, pending, observation);
+                publish(transfer, temporary, pending, observation, marker);
             }
+            String completionMarker = marker;
             tx.executeWithoutResult(status -> {
                 if (db.update("UPDATE pull_transfer SET status='PUBLISHED',acceptance_status=?,published_at=now(),data_location=?,claim_id=NULL,claimed_at=NULL,error_type=NULL,current_file=NULL WHERE id=? AND claim_id=?",
                         Boolean.TRUE.equals(transfer.get("xml_flow")) ? "NOT_STARTED" : "PENDING", location(config, id), id, claim) != 1)
                     throw new IllegalStateException("DELIVERY_CLAIM_LOST");
-                notification(id, true, null);
+                notification(id, completionMarker, null);
             });
         } catch (Exception error) {
             Map<String, Object> current = transfer(id);
@@ -495,7 +641,7 @@ public class PullProcessor implements TaskProcessor {
                 tx.executeWithoutResult(status -> {
                     if (db.update("UPDATE pull_transfer SET status='SOURCE_CHANGED',error_type='SOURCE_CHANGED',claim_id=NULL,claimed_at=NULL WHERE id=? AND claim_id=?", id, claim) != 1) return;
                     db.update("UPDATE pull_candidate SET stable_count=0,observed_at=now(),last_error='SOURCE_CHANGED' WHERE source_path=? AND source_id=(SELECT cast(config AS json)->>'sourceId' FROM pull_transfer WHERE id=?)", current.get("source_path"), id);
-                    notification(id, false, "SOURCE_CHANGED");
+                    notification(id, null, "SOURCE_CHANGED");
                     db.update("UPDATE pull_task_unit u SET transfer_id=NULL,status='WAITING_SOURCE',error_type='SOURCE_CHANGED' WHERE transfer_id=? "
                             + "AND NOT EXISTS (SELECT 1 FROM transfer_task o WHERE o.id=u.task_id AND (cast(o.pull_config AS json)->>'xmlFeedbackUrl') IS NOT NULL)", id);
                 });
@@ -503,11 +649,21 @@ public class PullProcessor implements TaskProcessor {
                     || ((Number) current.get("attempts")).intValue() >= 4) {
                 tx.executeWithoutResult(status -> {
                     if (db.update("UPDATE pull_transfer SET status='FAILED',error_type=?,claim_id=NULL,claimed_at=NULL WHERE id=? AND claim_id=?", reason(error), id, claim) != 1) return;
-                    notification(id, false, reason(error));
+                    notification(id, null, reason(error));
                 });
             } else db.update("UPDATE pull_transfer SET error_type=?,claim_id=NULL,claimed_at=NULL,next_run_at=now()+interval '5 seconds' WHERE id=? AND claim_id=?", reason(error), id, claim);
         }
     }
+
+    private void verifyObservation(RemoteFileClient remote, String path, JsonNode config, JsonNode frozen) throws IOException {
+        try {
+            if (!observe(remote, path, config).toString().equals(frozen.toString())) throw new Changed();
+        } catch (InvalidSource error) {
+            if (PullManifest.active(config)) throw new Changed();
+            throw error;
+        }
+    }
+
     private void download(RemoteFileClient remote, Map<String, Object> transfer, JsonNode config, JsonNode observation, Path temporary, String claim) throws IOException {
         String id = (String) transfer.get("id"), source = (String) transfer.get("source_path");
         for (JsonNode dir : observation.path("directories")) local(temporary, dir.asText(), true);
@@ -522,7 +678,7 @@ public class PullProcessor implements TaskProcessor {
             try (DownloadProgress output = new DownloadProgress(Files.newOutputStream(path,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS),
                     id, f.path("path").asText(), claim, f.path("size").asLong())) {
-                remote.read(config.path("unitType").asText().equals("FILE") ? source : source + "/" + f.path("path").asText(), output);
+                remote.read(PullManifest.businessPath(config, source, f.path("path").asText()), output);
             }
             long size = Files.size(path);
             String actual = digest(path);
@@ -569,18 +725,77 @@ public class PullProcessor implements TaskProcessor {
             try { out.close(); } finally { checkpoint(true); }
         }
     }
-    private void publish(String id, Path temporary, Path pending, JsonNode observation) throws IOException {
-        Path marker = pending.resolve(".sharing-complete");
-        byte[] content = completionMarker(id, observation);
-        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
-            verifyLocal(id, pending, observation); verifyMarker(marker, content); return;
+    private String publishedMarker(Map<String, Object> transfer, Path pending, JsonNode observation) throws IOException {
+        if (!Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) return null;
+        ControlledPaths.localDirectory(pending.toString());
+        String id = (String) transfer.get("id");
+        String legacy = ".sharing-complete";
+        if (Files.exists(pending.resolve(legacy), LinkOption.NOFOLLOW_LINKS)) {
+            verifyControl(pending.resolve(legacy),
+                    (id + "\n" + TaskWorker.sha256(observation.toString()) + "\n").getBytes(StandardCharsets.UTF_8));
+            verifyLocal(id, pending, observation, legacy);
+            return legacy;
         }
+        String marker = DeliveryManifest.markerName((String) transfer.get("owner_external_id"));
+        if (!Files.exists(pending.resolve(marker), LinkOption.NOFOLLOW_LINKS)) return null;
+        checkControlNames(observation, marker);
+        verifyControl(pending.resolve(marker), DeliveryManifest.EMPTY_MARKER);
+        verifyControl(pending.resolve(DeliveryManifest.NAME), deliveryManifest(transfer, observation));
+        verifyLocal(id, pending, observation, DeliveryManifest.NAME, marker);
+        return marker;
+    }
+
+    private static void checkControlNames(JsonNode observation, String marker) throws InvalidSource {
+        for (JsonNode dir : observation.path("directories")) checkControlName(dir.asText(), marker);
+        for (JsonNode file : observation.path("files")) checkControlName(file.path("path").asText(), marker);
+    }
+
+    private static void checkControlName(String path, String marker) throws InvalidSource {
+        if (path.equalsIgnoreCase(marker) || path.equalsIgnoreCase(DeliveryManifest.NAME))
+            throw new InvalidSource("PUBLICATION_CONTROL_NAME_CONFLICT");
+    }
+
+    private byte[] deliveryManifest(Map<String, Object> transfer, JsonNode observation) {
+        String id = (String) transfer.get("id");
+        DeliveryManifest xml = new DeliveryManifest((String) transfer.get("owner_external_id"),
+                (String) transfer.get("owner_task_id"), "PULL");
+        xml.attribute("transferId", id);
+        xml.startEntries();
+        List<String> directories = new ArrayList<>();
+        for (JsonNode dir : observation.path("directories")) directories.add(dir.asText());
+        directories.stream().sorted().forEach(xml::directory);
+        for (var file : db.rows("SELECT * FROM pull_file WHERE transfer_id=? ORDER BY relative_path", id))
+            xml.file((String) file.get("relative_path"), ((Number) file.get("size_bytes")).longValue(),
+                    (String) file.get("actual_hash"), null);
+        return xml.bytes();
+    }
+
+    private void publish(Map<String, Object> transfer, Path temporary, Path pending, JsonNode observation,
+                         String marker) throws IOException {
+        String id = (String) transfer.get("id");
         if (!Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) {
             verifyLocal(id, temporary, observation);
             try { Files.move(temporary, pending, StandardCopyOption.ATOMIC_MOVE); }
             catch (AtomicMoveNotSupportedException error) { directory(pending.getParent(), pending.getFileName().toString()); }
         }
         ControlledPaths.localDirectory(pending.toString());
+        Path manifest = pending.resolve(DeliveryManifest.NAME);
+        Path draft = pending.resolve(".sharing-manifest-" + id);
+        byte[] content = deliveryManifest(transfer, observation);
+        if (Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) {
+            verifyControl(manifest, content);
+            verifyLocal(id, pending, observation, DeliveryManifest.NAME);
+            Files.createFile(pending.resolve(marker));
+            return;
+        }
+        if (Files.exists(draft, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(draft, LinkOption.NOFOLLOW_LINKS) || Files.size(draft) > content.length)
+                throw new IOException("PUBLICATION_MANIFEST_CONFLICT");
+            byte[] prefix = Files.readAllBytes(draft);
+            if (prefix.length > content.length || !Arrays.equals(prefix, Arrays.copyOf(content, prefix.length)))
+                throw new IOException("PUBLICATION_MANIFEST_CONFLICT");
+            Files.delete(draft);
+        }
         // The fallback exposes data only when the completion marker is written last and consumed by the recipient.
         boolean complete;
         try { verifyLocal(id, pending, observation); complete = true; }
@@ -597,47 +812,54 @@ public class PullProcessor implements TaskProcessor {
             }
             verifyLocal(id, pending, observation);
         }
-        Files.write(marker, content, StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS);
+        Files.write(draft, content, StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS);
+        verifyControl(draft, content);
+        Files.move(draft, manifest);
+        verifyControl(manifest, content);
+        Files.createFile(pending.resolve(marker));
     }
 
-    private static byte[] completionMarker(String id, JsonNode observation) {
-        return (id + "\n" + TaskWorker.sha256(observation.toString()) + "\n").getBytes(StandardCharsets.UTF_8);
+    private static void verifyControl(Path path, byte[] content) throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) != content.length
+                || !Arrays.equals(Files.readAllBytes(path), content)) throw new IOException("PUBLICATION_CONTROL_MISMATCH");
     }
-    private static void verifyMarker(Path marker, byte[] content) throws IOException {
-        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS) || Files.size(marker) != content.length
-                || !Arrays.equals(Files.readAllBytes(marker), content)) throw new IOException("PUBLICATION_MARKER_CONFLICT");
-    }
-    private void verifyLocal(String id, Path root, JsonNode observation) throws IOException {
+    private void verifyLocal(String id, Path root, JsonNode observation, String... controls) throws IOException {
         ControlledPaths.localDirectory(root.toString());
-        Set<String> expectedPaths = new HashSet<>();
-        for (JsonNode d : observation.path("directories")) expectedPaths.add(d.asText());
-        for (var f : db.rows("SELECT * FROM pull_file WHERE transfer_id=?", id)) {
-            String relative = (String) f.get("relative_path"); expectedPaths.add(relative);
-            Path path = local(root, relative, false);
-            if (!(Boolean) f.get("verified") || Files.size(path) != ((Number) f.get("size_bytes")).longValue()
-                    || !digest(path).equals(f.get("actual_hash"))) throw new IOException("PUBLICATION_CONTENT_MISMATCH");
-        }
+        Set<String> directories = new HashSet<>();
+        for (JsonNode d : observation.path("directories")) directories.add(d.asText());
+        Map<String, Map<String, Object>> files = new HashMap<>();
+        for (var file : db.rows("SELECT * FROM pull_file WHERE transfer_id=?", id))
+            files.put((String) file.get("relative_path"), file);
+        Set<String> controlNames = Set.of(controls);
         try (var paths = Files.walk(root)) {
             Iterator<Path> iterator = paths.iterator();
             while (iterator.hasNext()) {
                 Path p = iterator.next(); if (p.equals(root)) continue;
                 String relative = root.relativize(p).toString().replace('\\', '/');
-                if (Files.isSymbolicLink(p) || (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
-                        || (!relative.equals(".sharing-complete") && !expectedPaths.contains(relative))) throw new IOException("PUBLICATION_EXTRA_OR_SPECIAL_FILE");
+                var attributes = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attributes.isOther() || attributes.isSymbolicLink()) throw new IOException("PUBLICATION_EXTRA_OR_SPECIAL_FILE");
+                if (attributes.isDirectory() && directories.remove(relative)) continue;
+                if (!attributes.isRegularFile()) throw new IOException("PUBLICATION_EXTRA_OR_SPECIAL_FILE");
+                if (controlNames.contains(relative)) continue;
+                var file = files.remove(relative);
+                if (file == null) throw new IOException("PUBLICATION_EXTRA_OR_SPECIAL_FILE");
+                if (!(Boolean) file.get("verified") || attributes.size() != ((Number) file.get("size_bytes")).longValue()
+                        || !digest(p).equals(file.get("actual_hash"))) throw new IOException("PUBLICATION_CONTENT_MISMATCH");
             }
         }
+        if (!directories.isEmpty() || !files.isEmpty()) throw new IOException("PUBLICATION_CONTENT_MISMATCH");
     }
 
-    private void notification(String id, boolean success, String error) {
+    private void notification(String id, String marker, String error) {
+        boolean success = marker != null;
         var t = transfer(id);
         if (Boolean.TRUE.equals(t.get("xml_flow"))) return;
         try {
             JsonNode config = json.readTree((String) t.get("config"));
-            var task = db.one("SELECT external_task_id FROM transfer_task WHERE id=?", t.get("owner_task_id"));
             String noticeId = UUID.randomUUID().toString();
             ObjectNode notice = json.createObjectNode();
             notice.put("notificationId", noticeId); notice.put("taskRecordId", (String) t.get("owner_task_id"));
-            notice.put("taskId", (String) task.get("external_task_id")); notice.put("transferId", id);
+            notice.put("taskId", (String) t.get("owner_external_id")); notice.put("transferId", id);
             notice.put("sourceVersion", (String) t.get("source_version")); notice.put("stage", "PULL_RESULT");
             notice.put("result", success ? "TECHNICALLY_PASSED" : "FAILED"); notice.put("unitType", config.path("unitType").asText());
             if (success) {
@@ -652,7 +874,7 @@ public class PullProcessor implements TaskProcessor {
                 notice.put("totalFiles", evidence.size()); notice.put("totalBytes", bytes);
                 JsonNode observed = json.readTree((String) t.get("observation"));
                 notice.put("controlFiles", observed.path("controlFiles").asInt()); notice.put("controlBytes", observed.path("controlBytes").asLong());
-                notice.put("completionMarker", ".sharing-complete");
+                notice.put("completionMarker", marker);
             } else notice.put("errorType", error);
             String payload = notice.toString();
             outbox.insertNotification(noticeId, (String) t.get("owner_task_id"), "PULL:" + id, success ? "TECHNICALLY_PASSED" : "FAILED",
@@ -712,6 +934,8 @@ public class PullProcessor implements TaskProcessor {
         if (Boolean.TRUE.equals(old.get("xml_flow")))
             throw TaskService.error(HttpStatus.CONFLICT, "REDELIVERY_CONFLICT");
         JsonNode config = json.readTree((String) old.get("config"));
+        if ("HASH".equals(config.path("validation").asText()) && !PullManifest.active(config))
+            throw TaskService.error(HttpStatus.CONFLICT, PullManifest.CUTOVER);
         ObjectNode frozen = (ObjectNode) json.readTree((String) old.get("observation"));
         String endpointId = (String) old.get("endpoint_id"), path = (String) old.get("source_path");
         Version version = version(endpointId, path, config, frozen);
@@ -741,13 +965,13 @@ public class PullProcessor implements TaskProcessor {
     private void remind(String task, int seconds) {
         db.update("UPDATE pull_transfer SET acceptance_reminded_at=now() WHERE id IN (SELECT transfer_id FROM pull_task_unit WHERE task_id=?) AND acceptance_status='PENDING' AND published_at<now()-(? * interval '1 second') AND acceptance_reminded_at IS NULL", task, seconds);
     }
-    private void unitFailure(Task task, String path, Exception error) {
-        tx.executeWithoutResult(status -> {
+    private boolean unitFailure(Task task, String path, Exception error) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
             db.update("UPDATE pull_task_unit SET attempts=attempts+1,error_type=? WHERE task_id=? AND source_path=?", reason(error), task.taskRecordId, path);
             var unit = db.one("SELECT attempts FROM pull_task_unit WHERE task_id=? AND source_path=?", task.taskRecordId, path);
             if (error instanceof InvalidSource || error instanceof IllegalArgumentException || ((Number) unit.get("attempts")).intValue() >= 4) {
                 db.update("UPDATE pull_task_unit SET status='FAILED' WHERE task_id=? AND source_path=?", task.taskRecordId, path);
-                if (task.schedulerPull) return;
+                if (task.schedulerPull) return true;
                 JsonNode config;
                 try { config = json.readTree((String) db.one("SELECT pull_config FROM transfer_task WHERE id=?", task.taskRecordId).get("pull_config")); }
                 catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw new IllegalStateException(e); }
@@ -757,18 +981,20 @@ public class PullProcessor implements TaskProcessor {
                 String payload = notice.toString();
                 outbox.insertNotification(noticeId, task.taskRecordId, "PULL_UNIT:" + TaskWorker.sha256(path), "FAILED", "JSON",
                         config.path("notificationUrl").asText(), payload, TaskWorker.sha256(payload));
+                return true;
             }
-        });
+            return false;
+        }));
     }
     private Map<String, Object> transfer(String id) {
-        return db.one("SELECT t.*,o.endpoint_revision_id AS owner_revision,(cast(o.pull_config AS json)->>'xmlFeedbackUrl') IS NOT NULL AS xml_flow FROM pull_transfer t "
+        return db.one("SELECT t.*,o.external_task_id AS owner_external_id,o.endpoint_revision_id AS owner_revision,(cast(o.pull_config AS json)->>'xmlFeedbackUrl') IS NOT NULL AS xml_flow FROM pull_transfer t "
                 + "JOIN transfer_task o ON o.id=t.owner_task_id WHERE t.id=?", id);
     }
     private static String reason(Exception error) { return error.getMessage() != null && error.getMessage().matches("[A-Z][A-Z0-9_]{2,80}") ? error.getMessage() : error.getClass().getSimpleName(); }
     private static String location(JsonNode config, String id) { return config.path("accessBase").asText().replaceAll("/+$", "") + "/pending/" + id + "/"; }
     private static String control(String path, boolean file, String name) { return path + (file ? "." : "/") + name; }
     private static boolean isControl(String name, JsonNode config) {
-        return name.equals(config.path("manifestName").asText()) || name.equals(config.path("readyName").asText())
+        return PullManifest.controlName(name) || name.equals(config.path("manifestName").asText()) || name.equals(config.path("readyName").asText())
                 || (config.path("unitType").asText().equals("FILE") && ((config.hasNonNull("manifestName") && name.endsWith("." + config.path("manifestName").asText()))
                     || (config.hasNonNull("readyName") && name.endsWith("." + config.path("readyName").asText()))));
     }
@@ -800,7 +1026,7 @@ public class PullProcessor implements TaskProcessor {
         try { ControlledPaths.relative(value); }
         catch (IllegalArgumentException error) { throw new InvalidSource("INVALID_SOURCE_PATH"); }
         if (value.contains("/") || value.matches(".*[<>:\"|?*].*") || value.endsWith(".") || value.endsWith(" ")
-                || value.startsWith(".sharing-") || value.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?")) throw new InvalidSource("INVALID_SOURCE_NAME");
+                || value.toLowerCase(Locale.ROOT).startsWith(".sharing-") || value.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?")) throw new InvalidSource("INVALID_SOURCE_NAME");
     }
     private static void safeRelative(String value) throws InvalidSource { for (String part : value.split("/", -1)) safeName(part); }
     private static Path directory(Path root, String name) throws IOException {

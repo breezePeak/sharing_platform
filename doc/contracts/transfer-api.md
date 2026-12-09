@@ -4,53 +4,54 @@
 
 ## 调用方与配置
 
-任务受理、查询和拉取验收按 `platform.transfers.callers` 中配置的调用方执行。只有一个调用方时自动使用该配置。多个调用方通过 `X-Caller-Id` 选择路由和数据范围。生产代理按可信来源重设该请求头，并限制可访问的 API。每个调用方配置允许的 `endpoint-ids` 和固定 `notification-url`。连接凭据和通知地址由服务端配置。
+任务受理、查询和拉取验收从数据库 `transfer_caller` 表读取调用方、授权连接和回调地址。只有一个调用方时自动使用该配置。多个调用方通过 `X-Caller-Id` 选择路由和数据范围。生产代理按可信来源重设该请求头，并限制可访问的 API。管理员配置方式见 [使用手册](../使用手册.md#配置连接和调用方)。
 
-单调用方配置示例。
+通知 URL 只允许 HTTP(S)，且不跟随重定向。没有配置调用方时返回 `503 CALLER_NOT_CONFIGURED`。多调用方未指定名称时返回 `400 CALLER_REQUIRED`，指定未知名称时返回 `400 CALLER_NOT_CONFIGURED`。
 
-```yaml
-platform:
-  transfers:
-    workers: 2
-    notification-attempts: 5
-    callers:
-      scheduler:
-        endpoint-ids: ["已配置的 endpoint UUID"]
-        notification-url: https://已授权接收端.example/notify
+通过「路由配置」保存的推送规则存储在数据库 `push_route` 表。新任务必须通过 XML `type` 或 JSON `sourceCode` 选择规则。源目录为本地绝对路径。网页配置的目标为 FTP 绝对目录，迁移保留的相对目标按 `endpoint.writeRoot` 解释。解析后的 `targetPath` 必须等于允许的目标或位于其下。路由通知 URL 可省略并继承调用方 URL。禁用路由返回 400 `ROUTE_DISABLED`，找不到规则或配置不全返回 `ROUTE_NOT_CONFIGURED`。
+
+任务快照包含实际源目录、目标范围、连接修订和通知 URL，与任务同事务保存。更改规则后，已受理的任务继续使用原快照。
+
+## 查询推送产品类别
+
+`GET /api/transfers/push-product-types` 返回当前已启用且连接可用的全局推送产品类别，按 `sourceCode` 排序。没有符合条件的规则时返回空的 `productTypes`。接口禁止缓存。
+
+```json
+{
+  "callerId": "center",
+  "productTypes": [{"sourceCode":"weather","routeVersion":"web-3","endpointId":"<uuid>",
+                    "endpointName":"联调目标","protocol":"FTP","targetPath":"/deliver"}]
+}
 ```
 
-`endpoint-ids` 由管理员维护。通知 URL 只允许 HTTP(S)，不跟随重定向。没有配置调用方时返回 `503 CALLER_NOT_CONFIGURED`。多调用方未指定名称时返回 `400 CALLER_REQUIRED`，指定未知名称时返回 `400 CALLER_NOT_CONFIGURED`。
-
-支持在同一调用方下配置完整路由；无需新管理系统，修改受限外置 YAML 后按现有方式重启加载：
-
-```yaml
-platform:
-  transfers:
-    callers:
-      scheduler:
-        endpoint-ids: ["endpoint UUID"]
-        notification-url: https://receiver.example/notify
-        routes:
-          weather:
-            enabled: true
-            version: "2026-11-16.1"
-            endpoint-id: "endpoint UUID"
-            source-root: source
-            target-root: deliver
-            notification-url: https://receiver.example/weather-notify
-```
-
-`source-root` 是 `platform.endpoints.local-roots` 的本地目录引用。网页推送绑定的 `target-root` 是已存在的 FTP 绝对目录，旧相对路由按 `endpoint.writeRoot` 解释。请求 `sourceRoot` 必须匹配路由引用，解析后的 `targetPath` 必须等于允许的目标或位于其下。对于绝对绑定，JSON 可填写绝对 `targetPath`，相对路径优先按连接已有写入根解释，连接未设写入根时按绑定目录解释。XML `type` / JSON `sourceCode` 命中路由后校验 endpoint、启用状态、路径和版本，endpoint 仍须在调用方授权列表内。路由通知 URL 可省略并继承调用方 URL，网页路径修改沿用原主机和端口。禁用路由的新任务返回 400 `ROUTE_DISABLED`，配置不完整返回 `ROUTE_NOT_CONFIGURED`。
-
-直接指定 endpoint 的 JSON 请求可沿用 endpoint 修订的源根引用和目标范围，通知继承调用方配置。完整快照含 callerId、type、启用状态、版本、实际源目录、目标范围、endpoint 修订及通知 URL，与任务同事务保存。重放按原规范请求及原 endpoint 比较，之后路由改名、改目标或通知地址、停用均不会改变原任务。
+`sourceCode` 用于 JSON `sourceCode` 和 XML `type`。`targetPath` 是解析后的远端目录。需要生成按文件推送的任务单时，通过仓库目录接口查询文件路径及其对应的路由版本。
 
 ## 可选推送连接
 
-`GET /api/transfers/push-endpoints` 返回当前调用方范围内已启用且配置了推送目录的连接。可选的 `sourceCode` 命中路由时，列表只返回该路由指定的连接。`sourceRoot` 是可用于任务请求的源根引用。
+`GET /api/transfers/push-endpoints?sourceCode=weather` 返回该推送规则对应的已启用连接。
 
 ```json
-{"endpoints":[{"endpointId":"<uuid>","name":"联调目标","protocol":"FTP","sourceRoot":"source"}]}
+{"endpoints":[{"endpointId":"<uuid>","name":"联调目标","protocol":"FTP"}]}
 ```
+
+## 查询推送仓库目录
+
+`GET /api/transfers/push-source-tree?sourceCode=weather` 查询 `weather` 推送规则所配置的源目录。路由和连接须启用。接口禁止缓存。
+
+```json
+{
+  "routeVersion": "web-3",
+  "entries": [
+    {"path":"incoming","type":"DIRECTORY"},
+    {"path":"incoming/雨量.bin","type":"FILE","sizeBytes":123},
+    {"path":"待处理","type":"DIRECTORY"}
+  ]
+}
+```
+
+省略 `path` 时从仓库根开始。指定 `path=incoming` 时返回该子目录下的条目。默认递归，`recursive=false` 只返回直属条目。结果按仓库根下的相对路径排序，包含空目录，跳过链接、特殊文件和无法写入任务单的路径。文件是否就绪由推送预检判断。
+
+单次最多扫描 5,000 个条目、递归 32 层。超限返回 `422 SOURCE_TREE_LIMIT`，可缩小 `path` 范围或逐层查询。非法相对路径返回 `400 INVALID_SOURCE_PATH`，找不到子目录返回 `404 SOURCE_PATH_NOT_FOUND`，目录访问被拒返回 `403 SOURCE_ACCESS_DENIED`，读失败返回 `503 SOURCE_UNAVAILABLE`。响应中的路径和版本可用于[按文件推送 XML 任务单](provisional/legacy-xml.md#按文件推送)。
 
 ## 创建与重放
 
@@ -59,7 +60,7 @@ platform:
 推送示例：
 
 ```json
-{"taskId":"job-001","direction":"PUSH","endpointId":"<uuid>","sourceCode":"weather","sourceRoot":"configured-local-source-ref","targetPath":"batch/001","products":[{"productId":"product-1","productPath":"products/product-1","productName":"示例产品"}]}
+{"taskId":"job-001","direction":"PUSH","endpointId":"<uuid>","sourceCode":"weather","targetPath":"batch/001","products":[{"productId":"product-1","productPath":"products/product-1","productName":"示例产品"}]}
 ```
 
 PULL 请求字段见 [来源配置](#pull-来源配置与源清单)和[用监听配置执行单次拉取](#用监听配置执行单次拉取)。
@@ -80,7 +81,13 @@ PULL 请求字段见 [来源配置](#pull-来源配置与源清单)和[用监听
 
 PUSH 的 `fileCount` 可选；提供时必须等于 `products` 数量。每个产品对应受控源根目录下的非空产品目录。默认拒绝零字节文件及 `.tmp`、`.part`、`.crdownload` 后缀，可通过 `platform.transfers.allow-zero-byte-files` 和 `platform.transfers.temporary-suffixes` 调整。PUSH 连接需配置 `writeRoot`、`probeDirectory` 和 `localSourceRef`；预检在探测目录实际写入、回读、改名并清理。预检通过后的 PRECHECK 通知获关联 ACK 前不上传业务文件。
 
-交付位置为 `targetPath/sourceCode/taskRecordId/productId/相对路径`（未提供 `sourceCode` 时使用安全的调用方 ID）。任务根目录的 `_manifest.xml` 记录固定目录和文件大小、SHA-256；最后发布的 `_READY` 为 UTF-8 文本，含 `taskId`、`manifestSha256`、`productCount`。接收方须按匹配的标记与清单消费，外部规则仍需联调。发布结果不明时状态为 `RECONCILING`，不发失败完成单；重入先回读标记和清单，再决定是否续发。确认发布后执行状态为 `SUCCEEDED`，阶段进入 `NOTIFYING`；COMPLETE ACK 与阶段 `COMPLETE` 同事务提交。已确认成功的 COMPLETE 通知列出全部原产品及相对交付路径；通知补发不重新传输。
+交付位置为 `targetPath/sourceCode/taskRecordId/productId/相对路径`（未提供 `sourceCode` 时使用安全的调用方 ID）。平台完整回读业务文件，校验任务根目录中的 `_manifest.xml`，最后发布 0 字节的 `<taskId>.ok`。发布结果不明时状态为 `RECONCILING`，不发失败完成单；重入先回读标记和清单，再决定是否续发。确认发布后执行状态为 `SUCCEEDED`，阶段进入 `NOTIFYING`；COMPLETE ACK 与阶段 `COMPLETE` 同事务提交。已确认成功的 COMPLETE 通知列出全部原产品及相对交付路径；通知补发不重新传输。
+
+### 推送和拉取交付清单
+
+交付目录中的 `_manifest.xml` 使用 UTF-8。新版根节点为 `<manifest version="2">`，属性 `taskId` 为原任务单编号，`taskRecordId` 为平台任务记录 ID，`direction` 为 `PUSH` 或 `PULL`。推送另有 `productCount`，拉取另有交付单元的 `transferId`。`directory` 条目的 `path` 包括空目录。`file` 条目记录相对于交付根的 `path`、字节数 `size` 和校验后的 `sha256`，推送文件路径包含产品目录并单列 `productId` 属性。
+
+接收端仅消费有对应 0 字节普通文件 `<taskId>.ok` 且清单有效的交付。新任务的 `taskId` 须能安全用于文件名，支持中文和内部空格，路径分隔符、系统保留名和超长文件名返回 `INVALID_TASK`。拉取交付根目录的业务条目与任一控制文件重名（包括大小写差异）时报告 `PUBLICATION_CONTROL_NAME_CONFLICT`。历史交付和已生成的通知保留原样，升级前已固定的推送清单继续使用其原始版本。
 
 ## 通知与 ACK
 
@@ -99,47 +106,45 @@ PUSH 的 `fileCount` 可选；提供时必须等于 `products` 数量。每个�
 
 ## PULL 来源配置与源清单
 
-以下为本轮实施契约，真实业务端尚须联调确认。配置在受限的外置 Spring YAML 中，来源快照和配置摘要随任务持久化。`sourceId` 是稳定来源身份；新增任务不能自带主机、凭据、回调 URL、校验基准或本机绝对路径。调用方必须同时获得 endpoint 和来源的授权。
+可在受限的外置 Spring YAML 中配置拉取来源，平台会为尚未绑定的来源生成停用的监听。API 拉取任务以 `listenerId` 选择由旧版拉取来源管理的监听，调用方须同时获得连接和来源授权。
 
 ```yaml
 platform:
-  endpoints:
-    local-roots:
-      delivery: D:/sharing/delivery
   pulls:
     intake-enabled: true
     sources:
       weather:
         endpoint-id: <已配置连接的 UUID>
         source-path: incoming
-        target-ref: delivery
+        local-root: D:/sharing/delivery
         caller-ids: [scheduler]
         recipient-id: business
         access-base: smb://business-share/weather
-        unit-type: PACKAGE_DIR
         scan-depth: 1
-        file-pattern: '*'
-        stable-observations: 3
         observation-seconds: 60
         validation: HASH
-        manifest-name: _manifest.json
-        ready-name: _READY
         acceptance-seconds: 86400
 ```
 
-连接需设置 `readRoot` 和 `localTargetRef=delivery`；本机根目录应已存在且受操作系统权限保护。`scheduler` 和 `business` 在 `platform.transfers.callers` 分别配置允许的 endpoint 与固定通知 URL。交付通知发往 `business` 的固定 URL；尚未产生源版本的整单接入/执行失败使用任务调用方的通知 URL。
+使用外置来源配置时，连接需设置 `readRoot`，本地落地目录须已存在。业务调用方和接收方须在数据库 `transfer_caller` 表具备连接授权。
 
-`sourcePath` 相对连接 `readRoot`，必须处于来源 `source-path` 或其子路径。`/` 表示连接读取根，须使用目录扫描。`targetPath` 必须等于来源和连接的交付引用。`scan-depth=0`（默认）将该路径本身作为单元，`1..8` 在指定层级匹配单元，`-1` 递归匹配 `FILE` 单元。发现时使用标准文件名 glob。PACKAGE_DIR 递归保留目录、空目录和文件，不解压压缩文件；FILE 直接复制普通文件。业务单元上限 10000，单元内文件及目录合计上限 100000、递归层级上限 32，超限明确失败。
+`sourcePath` 相对连接 `readRoot`，必须处于来源 `source-path` 或其子路径。`/` 表示连接读取根。BASIC 的 `scan-depth=0` 将路径本身作为单元，`1..8` 在指定层级匹配单元，`-1` 递归匹配 `FILE` 单元。PACKAGE_DIR 递归保留目录、空目录和文件。业务单元上限 10000，单元内文件及目录合计上限 100000、递归层级上限 32。
 
-未配置 `ready-name` 时按完整、间隔达到 `observation-seconds` 的相同观察累计稳定次数；部分扫描失败不会累计。默认 3 次/60 秒只是来源就绪约定，不能证明上游没有漏生产。配置完成标记时按该信号判断；同时有清单时，标记必须绑定清单的 SHA-256。BASIC 无清单时记录 `SIZE_MTIME_SET / WEAK`，无法发现所有同大小同修改时间覆盖。HASH 缺少基准保持 `WAITING_SOURCE`，不降级。
+BASIC 直接扫描业务文件，按间隔达到 `observation-seconds` 的相同观察累计稳定次数。部分扫描失败不会累计。版本记为 `SIZE_MTIME_SET / WEAK`，`expectedHash` 为 `null`。
 
-PACKAGE_DIR 的清单位于 `单元路径/manifest-name`；FILE 的清单为 `文件路径.manifest-name`，例如 `a.bin._manifest.json`。完成标记使用相同规则。清单为不超过 1 MiB 的 UTF-8 JSON：
+HASH 的来源路径应为目录。上游写完业务文件并保存 `A_manifest.json` 或 `A_manifest.xml` 后，在同一目录另建一个 0 字节的 `A_manifest.json.ok` 或 `A_manifest.xml.ok`。平台发现空标记后读取对应清单。深度 0 和 1 扫描目录内的直属标记，深度 2 也扫描下一层子目录，`-1` 递归扫描。每份就绪清单形成一个独立批次，列出的文件路径相对于清单目录。清单使用 UTF-8，最大 1 MiB。
 
 ```json
 {"version":"upstream-v1","files":{"nested/a.bin":"<64 位 SHA-256 小写十六进制>"}}
 ```
 
-`files` 必须精确覆盖业务文件；FILE 使用原文件名作为键，目录使用单元内相对路径。清单文件本身的 SHA-256 是强版本依据；`version` 保留上游版本说明。`_READY` 内容为该清单的 64 位 SHA-256。源控制文件不交给业务区；通知中的 `totalFiles/totalBytes` 只计算业务文件，`controlFiles/controlBytes` 单独记录。未配置清单时 BASIC 的 `expectedHash=null`，即使有本地 `actualHash` 也不声称 HASH 通过。
+```xml
+<manifest version="upstream-v1">
+  <file path="nested/a.bin" sha256="64 位 SHA-256 十六进制"/>
+</manifest>
+```
+
+平台只拉清单中的业务文件。标记路径和对应清单的内容摘要用于区分批次及版本，`version` 保留上游版本说明。通知中的 `totalFiles/totalBytes` 统计业务文件，`controlFiles/controlBytes` 单独统计清单和空标记。
 
 ## PULL 查询、通知与验收
 
@@ -160,20 +165,20 @@ PACKAGE_DIR 的清单位于 `单元路径/manifest-name`；FILE 的清单为 `�
 }
 ```
 
-调用方须获同一连接和来源授权。省略 `sourcePath` 时使用监听范围。可提供更窄的相对路径，缩小扫描树并保留原单元层级和匹配规则。`sourceId` 和 `targetPath` 可省略，提供时须与监听配置一致。API 可引用已停用的监听，连接须保持启用。任务命中已登记的基线版本时，该单元跳过交付。没有其他单元时任务返回 `NO_NEW_DATA`。
+调用方须获连接和旧版拉取来源授权。新任务引用共享规则配置页管理的拉取规则时返回 `403 SOURCE_FORBIDDEN`。省略 `sourcePath` 时使用监听范围，也可提供更窄的相对路径。拉取请求出现旧字段 `sourceId` 或 `targetPath` 会返回 `400 INVALID_TASK`。API 可引用停用的旧版监听，连接须保持启用。命中基线的版本跳过交付，无其他单元时返回 `NO_NEW_DATA`。
 
 任务查询返回 `triggerType`（`API`、`MANUAL`、`SCHEDULE`）、`listenerId` 和 `listenerRevision`。监听管理页按运行记录列出新建或复用的任务。文件匹配表达式用于发现单元。只要实际单元边界、规范路径、版本依据和交付范围一致，重叠的匹配规则共享同一交付。版本依据或单元边界无法安全对齐时，保存或受理返回范围冲突。
 
 下载中源属性/集合变化会终止旧基准轮次、清零稳定观察并返回候选阶段。重新满足就绪条件后使用新 transferId；强清单版本未变化但观察基准已失效时，同样保留旧轮次历史后切换新轮次。该行为仅用于已记录的 `SOURCE_CHANGED`，不用于普通网络重试、通知补发或业务拒绝。
 
-技术检查通过后，发布意图先落库，再优先同文件系统移动到 `pending/transferId/`；无法原子移动时校验复制结果，最后写 `.sharing-complete`。标记内容依次为 transferId、固定观察清单 SHA-256（每项一行）。**接收方必须忽略缺少有效标记的目录。** `access-base` 只允许有主机名的 HTTP(S)/SMB 映射，不接受 `C:/...`、`file://...` 充当业务访问位置；应用不实现该映射的读取服务，业务可达性须部署联调验证。
+技术检查通过后，发布意图先落库，再优先同文件系统移动到 `pending/transferId/`。复制或移动结束后核验业务文件，发布并核验 `_manifest.xml`，最后创建 0 字节的 `<taskId>.ok`。每个交付单元都使用所属任务的原任务单编号。**接收方必须忽略缺少有效标记的目录。** `access-base` 只允许有主机名的 HTTP(S)/SMB 映射，不接受 `C:/...`、`file://...` 充当业务访问位置；应用不实现该映射的读取服务，业务可达性须部署联调验证。
 
 ### 历史拉取任务的 JSON 通知与验收
 
 本节适用于升级前按旧配置受理的拉取任务。每个交付只生成一份固定 `PULL_RESULT` 通知；关联多个任务时所有任务都能查询该通知。成功内容示意：
 
 ```json
-{"notificationId":"<uuid>","taskRecordId":"<首次任务 uuid>","taskId":"job-002","stage":"PULL_RESULT","result":"TECHNICALLY_PASSED","transferId":"<uuid>","sourceVersion":"<64 位摘要>","unitType":"PACKAGE_DIR","versionBasis":"MANIFEST_SHA256","versionStrength":"STRONG","totalFiles":1,"totalBytes":123,"controlFiles":2,"controlBytes":256,"validationLevel":"HASH","dataLocation":"smb://business-share/weather/pending/<transferId>/","completionMarker":".sharing-complete","files":[{"path":"nested/a.bin","size":123,"expectedHash":"<源基准>","actualHash":"<落盘摘要>"}]}
+{"notificationId":"<uuid>","taskRecordId":"<首次任务 uuid>","taskId":"job-002","stage":"PULL_RESULT","result":"TECHNICALLY_PASSED","transferId":"<uuid>","sourceVersion":"<64 位摘要>","unitType":"PACKAGE_DIR","versionBasis":"MANIFEST_SHA256","versionStrength":"STRONG","totalFiles":1,"totalBytes":123,"controlFiles":2,"controlBytes":256,"validationLevel":"HASH","dataLocation":"smb://business-share/weather/pending/<transferId>/","completionMarker":"job-002.ok","files":[{"path":"nested/a.bin","size":123,"expectedHash":"<源基准>","actualHash":"<落盘摘要>"}]}
 ```
 
 失败通知 `result=FAILED`，包含原因，不带有效 `dataLocation` 或 `validationLevel`，不启动业务验收。发布结果不明保持 `PUBLISHING / PUBLICATION_UNKNOWN` 并核对已保存意图；不能贸然发失败通知。通知 ACK 仍按上节回显原 notificationId 和 taskRecordId，丢 ACK 仅补原通知。

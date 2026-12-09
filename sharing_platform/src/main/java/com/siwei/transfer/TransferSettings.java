@@ -7,15 +7,12 @@ import org.springframework.stereotype.Component;
 @Component
 @ConfigurationProperties(prefix = "platform.transfers")
 public class TransferSettings {
-    private Map<String, Caller> callers = new HashMap<>();
     private int workers = 2;
     private int notificationAttempts = 5;
     private boolean pushIntakeEnabled = true;
     private boolean allowZeroByteFiles;
     private Set<String> temporarySuffixes = new HashSet<>(Set.of(".tmp", ".part", ".crdownload"));
 
-    public Map<String, Caller> getCallers() { return callers; }
-    public void setCallers(Map<String, Caller> callers) { this.callers = callers; }
     public int getWorkers() { return workers; }
     public void setWorkers(int workers) { this.workers = workers; }
     public int getNotificationAttempts() { return notificationAttempts; }

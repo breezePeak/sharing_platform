@@ -10,32 +10,39 @@ import static org.assertj.core.api.Assertions.*;
 
 class EndpointUnitTest {
     @TempDir Path directory;
-    @Test void localKeyIsGeneratedOnceAndSurvivesDatabasePasswordChange() throws Exception {
+    @Test void builtInKeyWorksAcrossProfilesWithoutAKeyFile() {
         var environment = new MockEnvironment().withProperty("user.home", directory.toString())
                 .withProperty("spring.datasource.password", "original-test-password");
         var revision = new EndpointRevision();
         revision.id = "local-test";
         revision.secret = new CredentialCipher(environment).encrypt("test-credential", revision.id);
-        Path key = directory.resolve(".sharing-platform/endpoint.key");
-        assertThat(Files.size(key)).isEqualTo(32);
-        byte[] original = Files.readAllBytes(key);
+        assertThat(revision.secret).startsWith("v1:local:");
 
+        environment.setActiveProfiles("prod");
         environment.setProperty("spring.datasource.password", "changed-test-password");
+        environment.setProperty("ENDPOINT_CREDENTIAL_ACTIVE_KEY", "alternate");
+        environment.setProperty("ENDPOINT_CREDENTIAL_KEYS", "local=" + TestCredentialKeys.newKey());
         assertThat(new CredentialCipher(environment).decrypt(revision)).isEqualTo("test-credential");
-        assertThat(Files.readAllBytes(key)).isEqualTo(original);
-
-        Files.write(key, new byte[0]);
-        assertThatThrownBy(() -> new CredentialCipher(environment))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("本机凭据密钥");
-        assertThat(Files.size(key)).isZero();
+        assertThat(directory.resolve(".sharing-platform")).doesNotExist();
     }
 
-    @Test void productionRequiresAnExplicitKeyEvenIfLocalProfileIsAlsoActive() {
-        var environment = new MockEnvironment().withProperty("user.home", directory.toString());
-        environment.setActiveProfiles("local", "prod");
-        assertThatThrownBy(() -> new CredentialCipher(environment))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ENDPOINT_CREDENTIAL_KEYS");
-        assertThat(directory.resolve(".sharing-platform")).doesNotExist();
+    @Test void oldCiphertextIsPreservedUntilTheOriginalKeyCanMigrateIt() throws Exception {
+        var revision = new EndpointRevision();
+        revision.id = "old-revision";
+        String oldKey = "older=" + TestCredentialKeys.newKey();
+        revision.secret = TestCredentialKeys.previousSecret("test-credential", revision.id, oldKey);
+
+        var environment = new MockEnvironment().withProperty("ENDPOINT_CREDENTIAL_KEYS", "older=" + TestCredentialKeys.newKey());
+        var wrongKey = new CredentialCipher(environment);
+        assertThatThrownBy(() -> wrongKey.decrypt(revision)).isInstanceOf(IllegalStateException.class).hasMessageContaining("认证失败");
+        assertThat(wrongKey.rewrap(revision)).isEqualTo(revision.secret);
+        assertThatThrownBy(() -> TestCredentialKeys.cipher().decrypt(revision))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("缺少密钥版本 older");
+
+        environment.setProperty("ENDPOINT_CREDENTIAL_KEYS", oldKey);
+        revision.secret = new CredentialCipher(environment).rewrap(revision);
+        assertThat(revision.secret).startsWith("v1:local:");
+        assertThat(TestCredentialKeys.cipher().decrypt(revision)).isEqualTo("test-credential");
     }
 
     @Test void encryptionIsRandomizedBoundToRevisionAndFailsClosed() {
@@ -46,16 +53,10 @@ class EndpointUnitTest {
         r.id = "version-two";
         assertThatThrownBy(() -> cipher.decrypt(r)).isInstanceOf(IllegalStateException.class);
         r.id = "version-one";
-        assertThatThrownBy(() -> new CredentialCipher("fixture", "fixture=" + TestCredentialKeys.newKey(), "").decrypt(r))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("认证失败");
-        assertThatThrownBy(() -> new CredentialCipher("rotated", TestCredentialKeys.NEXT, "").decrypt(r))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("缺少密钥版本 fixture");
-        assertThatThrownBy(() -> new CredentialCipher("", "", ""))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ENDPOINT_CREDENTIAL_KEYS");
-        assertThatThrownBy(() -> new CredentialCipher("fixture", "fixture=malformed", ""))
+        assertThatThrownBy(() -> new CredentialCipher(new MockEnvironment().withProperty("ENDPOINT_CREDENTIAL_KEYS", "older=malformed")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("格式无效");
         r.secret = r.secret.substring(0, r.secret.lastIndexOf(':') + 1) + "invalid!";
-        assertThatThrownBy(() -> cipher.decrypt(r)).isInstanceOf(IllegalStateException.class).hasMessageContaining("密文格式损坏");
+        assertThatThrownBy(() -> cipher.rewrap(r)).isInstanceOf(IllegalStateException.class).hasMessageContaining("密文格式损坏");
     }
     @Test void pathsRejectTraversalAndControlCharacters() {
         for (String value : new String[] {"../escape", "x/../escape", "/absolute", "a//b", "a\\b", "a\r\nDELE /", "-option", "."})

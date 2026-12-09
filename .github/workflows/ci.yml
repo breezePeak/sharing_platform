@@ -60,6 +60,7 @@ jobs:
         run: |
           node src/test/js/console.test.cjs
           node src/test/js/task-refresh.test.cjs
+          node src/test/js/task-statistics.test.cjs
       - name: Compile, unit test, package and run real database integration tests
         run: ./mvnw -B clean verify
       - name: Require complete Surefire and Failsafe results

@@ -11,6 +11,14 @@ class PushProcessorTest {
     @TempDir Path root;
     private final PushProcessor processor = new PushProcessor(null, null, null, new TransferSettings(), null);
 
+    @Test void completionMarkerIsOnePortableFilename() {
+        assertThat(DeliveryManifest.markerName("任务 01")).isEqualTo("任务 01.ok");
+        for (String id : List.of("../escape", "a/b", "a\\b", "a:b", "file\n", "NUL", "COM¹.log",
+                ".sharing-manifest", "中".repeat(85))) {
+            assertThatThrownBy(() -> DeliveryManifest.markerName(id)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private Task task(String... paths) {
         Task task = new Task();
         List<Map<String, Object>> products = new ArrayList<>();
@@ -58,6 +66,32 @@ class PushProcessorTest {
         Files.writeString(root.resolve("a/second.bin"), "second");
         assertThatThrownBy(() -> processor.verifySource(root, task, files, dirs))
                 .isInstanceOf(PushProcessor.SourceChanged.class).hasMessage("SOURCE_SET_CHANGED");
+    }
+
+    @Test void selectionFreezesExactlyTheFilesAndTheirParents() throws Exception {
+        Path nested = Files.createDirectories(root.resolve("a/nested"));
+        Path other = Files.createDirectory(root.resolve("b"));
+        Path selected = Files.writeString(nested.resolve("中文.bin"), "payload");
+        Files.writeString(other.resolve("second.bin"), "second");
+        Files.createDirectory(root.resolve("a/empty"));
+        Path sibling = Files.writeString(nested.resolve("ignored.tmp"), "unselected");
+        Task task = task(".");
+        task.selectedFiles = List.of("b/second.bin", "a/nested/中文.bin");
+        Path source = root.toRealPath();
+        var files = processor.scan(source, task);
+        var dirs = processor.scanDirectories(source, task);
+        assertThat(files).extracting(file -> file.path).containsExactly("a/nested/中文.bin", "b/second.bin");
+        assertThat(dirs).containsExactly("p0/a", "p0/a/nested", "p0/b");
+        Files.delete(sibling);
+        Files.writeString(other.resolve("after-precheck.bin"), "unselected");
+        processor.verifySource(source, task, files, dirs);
+        Files.writeString(selected, "changed");
+        assertThatThrownBy(() -> processor.verifySource(source, task, files, dirs)).hasMessage("SOURCE_CHANGED");
+        Files.delete(selected);
+        assertThatThrownBy(() -> processor.verifySource(source, task, files, dirs)).hasMessage("SOURCE_CHANGED");
+        task.selectedFiles = List.of("a/nested");
+        assertThatThrownBy(() -> processor.scan(source, task))
+                .isInstanceOf(java.io.IOException.class).hasMessage("LINK_OR_SPECIAL_FILE");
     }
 
     @Test void rejectsEmptyAndTemporaryFiles() throws Exception {

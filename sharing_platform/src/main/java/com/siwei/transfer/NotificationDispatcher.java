@@ -28,6 +28,9 @@ public class NotificationDispatcher {
     private final TransactionTemplate tx;
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER).build();
+    private final ThreadPoolExecutor sender = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>(), r -> {
+        Thread thread = new Thread(r, "notification-sender"); thread.setDaemon(true); return thread;
+    }, new ThreadPoolExecutor.DiscardPolicy());
     private final ExecutorService readers = Executors.newCachedThreadPool(r -> {
         Thread thread = new Thread(r, "notification-ack"); thread.setDaemon(true); return thread;
     });
@@ -41,9 +44,19 @@ public class NotificationDispatcher {
     }
 
     @Scheduled(fixedDelay = 1000)
+    public void schedulePoll() {
+        sender.execute(() -> {
+            try { poll(); }
+            catch (RuntimeException error) { log.warn("notification poll failed type={}", error.getClass().getSimpleName()); }
+        });
+    }
+
     public void poll() {
         List<Map<String, Object>> due = db.dueNotifications();
-        for (Map<String, Object> row : due) send(row);
+        for (Map<String, Object> row : due) {
+            if (Thread.currentThread().isInterrupted()) return;
+            send(row);
+        }
     }
 
     private void send(Map<String, Object> row) {
@@ -51,9 +64,10 @@ public class NotificationDispatcher {
         String claim = UUID.randomUUID().toString();
         int updated = db.claimNotification(id, claim);
         if (updated == 0) return;
+        String protocol = (String) row.get("protocol");
+        boolean schedulerXml = LegacyXml.SCHEDULER_PROTOCOL.equals(protocol);
         String error = null, ack = null;
         try {
-            String protocol = (String) row.get("protocol");
             HttpRequest request = HttpRequest.newBuilder(URI.create((String) row.get("recipient_url")))
                     .timeout(Duration.ofSeconds(10)).header("Content-Type", protocol.equals("JSON") ? "application/json" : "application/xml")
                     .POST(HttpRequest.BodyPublishers.ofString((String) row.get("payload"))).build();
@@ -62,12 +76,9 @@ public class NotificationDispatcher {
             HttpResponse<InputStream> response;
             try { response = pending.get(remaining(deadline), TimeUnit.NANOSECONDS); }
             catch (Exception e) { pending.cancel(true); throw e; }
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                response.body().close();
-                throw new IllegalStateException("HTTP " + response.statusCode());
-            }
             try (InputStream stream = response.body()) {
-                if (LegacyXml.SCHEDULER_PROTOCOL.equals(protocol)) ack = "HTTP " + response.statusCode();
+                if (response.statusCode() < 200 || response.statusCode() >= 300) error = "HTTP " + response.statusCode();
+                else if (schedulerXml) ack = "HTTP " + response.statusCode();
                 else {
                     Future<byte[]> reading = readers.submit(() -> stream.readNBytes(4097));
                     String body;
@@ -90,14 +101,15 @@ public class NotificationDispatcher {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); error = "INTERRUPTED";
         } catch (Exception e) {
-            error = e.getClass().getSimpleName();
+            Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+            if (error == null && ack == null) error = cause.getClass().getSimpleName();
         }
         if (ack != null) {
             String acceptedAck = ack;
             try {
                 tx.executeWithoutResult(status -> {
-                    int marked = db.ackNotification(id, claim, acceptedAck);
-                    if (marked == 1) db.resumeAfterPrecheck(taskId, id);
+                    int marked = db.ackNotification(id, claim, acceptedAck, schedulerXml);
+                    if (marked == 1 && !schedulerXml) db.resumeAfterPrecheck(taskId, id);
                 });
             } catch (RuntimeException persistenceFailure) {
                 log.warn("notification ACK persistence failed id={} type={}", id, persistenceFailure.getClass().getSimpleName());
@@ -114,5 +126,8 @@ public class NotificationDispatcher {
         if (nanos <= 0) throw new TimeoutException("ACK_DEADLINE");
         return nanos;
     }
-    @PreDestroy public void close() { readers.shutdownNow(); }
+    @PreDestroy public void close() {
+        sender.shutdownNow();
+        readers.shutdownNow();
+    }
 }

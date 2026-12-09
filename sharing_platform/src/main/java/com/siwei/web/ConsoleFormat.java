@@ -1,11 +1,11 @@
 package com.siwei.web;
 
+import com.siwei.transfer.TaskStatistics;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Collection;
 import java.util.stream.Collectors;
@@ -14,7 +14,7 @@ import java.util.stream.Collectors;
 public final class ConsoleFormat {
     public static final ConsoleFormat INSTANCE = new ConsoleFormat();
     private static final DateTimeFormatter TIME_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC);
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(TaskStatistics.ZONE);
     private static final String[] UNITS = {"B", "KB", "MB", "GB", "TB", "PB", "EB"};
     private static final BigDecimal STEP = BigDecimal.valueOf(1024);
 
@@ -52,7 +52,7 @@ public final class ConsoleFormat {
     public String time(Object value) {
         if (value == null) return "-";
         Instant instant = toInstant(value);
-        return instant == null ? value.toString() : TIME_FORMAT.format(instant) + " UTC";
+        return instant == null ? value.toString() : TIME_FORMAT.format(instant) + " 北京时间";
     }
 
     public String duration(Object secondsObj) {
@@ -133,6 +133,9 @@ public final class ConsoleFormat {
         if (value == null) return "-";
         switch (value) {
             case "QUEUED": return "排队等待";
+            case "RETRY_WAIT": return "等待重试";
+            case "PULL": return "拉取处理";
+            case "PUSH": return "推送处理";
             case "PRECHECK":
             case "PRECHECKING": return "预检查";
             case "SCANNING": return "扫描源端";
@@ -144,6 +147,7 @@ public final class ConsoleFormat {
             case "NOTIFYING": return "回调通知";
             case "WAITING_FEEDBACK": return "等待中心确认";
             case "PRECHECK_ACKED": return "预检已确认";
+            case "PRECHECK_PASSED": return "预检通过";
             case "WAITING_SOURCE": return "等待源就绪";
             case "WAITING_ACCEPTANCE": return "待业务验收";
             case "COMPLETE":
@@ -199,6 +203,45 @@ public final class ConsoleFormat {
             case "FAILED": return "扫描失败";
             case "INTERRUPTED": return "扫描中断";
             default: return value;
+        }
+    }
+
+    public String listenerError(String code) {
+        if (code == null) return null;
+        switch (code) {
+            case "SCAN_IO": return "连接 FTP/SFTP 失败或网络中断，本轮扫描未完成。";
+            case "SCAN_ERROR": return "扫描发生未预期的异常，请查看服务端日志。";
+            case "LISTENER_SCOPE_REVIEW_REQUIRED": return "来源规则或连接读取根已被修改，与监听保存的配置不一致，需人工确认后重新保存监听配置。";
+            case "ENDPOINT_DISABLED": return "扫描过程中所属连接已被停用。";
+            case "SCAN_SUPERSEDED": return "扫描进行中监听配置被修改，本轮作废，下一轮按新配置执行。";
+            case "SOURCE_FORBIDDEN": return "无权访问该监听引用的来源规则。";
+            case "SOURCE_MISSING": return "源路径在服务器上不存在，可能已被删除或改名。";
+            case "SCAN_TOO_LARGE": return "扫描范围内条目超过 10 万上限，请缩小监听范围。";
+            case "TOO_MANY_UNITS": return "业务单元数量超过 1 万上限，请缩小监听范围。";
+            case "SOURCE_TOO_LARGE": return "单个业务单元内文件和目录合计超过 10 万上限。";
+            case "SOURCE_TOO_DEEP": return "目录层级超过 32 层上限。";
+            case "UNIT_TYPE_MISMATCH": return "实际类型与配置的单元类型不符（文件/目录）。";
+            case "CASE_COLLISION": return "存在仅大小写不同的文件名，落地时会冲突，请先处理源目录。";
+            case "PUBLICATION_CONTROL_NAME_CONFLICT": return "交付根目录中的业务条目与任务清单或完成标记重名。";
+            case "LINK_OR_SPECIAL_FILE": return "源中存在符号链接或特殊文件，平台拒绝处理。";
+            case "NOT_REGULAR_FILE": return "发现非普通文件，平台拒绝处理。";
+            case "PATH_OUTSIDE_ROOT": return "路径超出连接读取根的允许范围。";
+            case "INVALID_SOURCE_NAME": return "文件名含 Windows 保留名或非法字符。";
+            case "INVALID_SOURCE_PATH": return "源路径不合法。";
+            case "HASH_SOURCE_REQUIRES_DIRECTORY": return "哈希校验需要监听目录，请将来源路径改为目录。";
+            case "READY_MISSING": return "就绪标记（.ok 文件）不存在，上游可能尚未写完。";
+            case "READY_NOT_EMPTY": return "就绪标记不是 0 字节空文件。";
+            case "INVALID_READY_NAME": return "就绪标记文件名不合法。";
+            case "MANIFEST_MISSING": return "清单文件缺失。";
+            case "INVALID_MANIFEST": return "清单文件格式不正确。";
+            case "EMPTY_MANIFEST": return "清单内容为空。";
+            case "INVALID_EXPECTED_HASH": return "清单中的哈希值格式不正确。";
+            case "MANIFEST_SET_MISMATCH": return "清单与目录实际文件不一致，上游可能尚未写完。";
+            case "MANIFEST_FILE_MISSING": return "清单中列出的文件在目录中不存在。";
+            case "INVALID_CONTROL_FILE": return "控制文件异常。";
+            case "CONTROL_TOO_LARGE": return "控制文件超过 1 MiB 上限。";
+            case "SOURCE_CHANGED": return "扫描过程中源文件发生变化，本轮结果作废。";
+            default: return code;
         }
     }
 

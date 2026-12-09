@@ -1,5 +1,6 @@
 package com.siwei.transfer;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.siwei.protocol.ControlledPaths;
 import java.util.*;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -19,22 +20,23 @@ public class PullSettings {
 
     static com.fasterxml.jackson.databind.node.ObjectNode configuredSnapshot(com.fasterxml.jackson.databind.ObjectMapper json,
             String id, Source source, String path, com.siwei.endpoint.EndpointRevision endpoint,
-            com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers) {
-        return configuredSnapshot(json, id, source, path, endpoint, roots, transfers, false);
+            TransferSettings.Caller recipient) {
+        return configuredSnapshot(json, id, source, path, endpoint, recipient, false);
     }
 
     static com.fasterxml.jackson.databind.node.ObjectNode configuredSnapshot(com.fasterxml.jackson.databind.ObjectMapper json,
             String id, Source source, String path, com.siwei.endpoint.EndpointRevision endpoint,
-            com.siwei.endpoint.EndpointSettings roots, TransferSettings transfers, boolean managed) {
+            TransferSettings.Caller recipient, boolean managed) {
         try {
-            if (!endpoint.endpointId.equals(source.endpointId) || (!managed && !Objects.equals(source.targetRef, endpoint.localTargetRef)))
+            if (!endpoint.endpointId.equals(source.endpointId))
                 throw new IllegalArgumentException();
             resolveScope(endpoint.readRoot, source.sourcePath);
             if (resolveScope(endpoint.readRoot, path).length() > 1000) throw new IllegalArgumentException();
             if (!within(path, source.sourcePath)) throw new IllegalArgumentException();
-            if (source.scanDepth == 0 && "/".equals(path) && (!managed || "/".equals(endpoint.readRoot)))
+            boolean hash = "HASH".equals(source.validation);
+            if (!hash && source.scanDepth == 0 && "/".equals(path) && (!managed || "/".equals(endpoint.readRoot)))
                 throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "ROOT_REQUIRES_DIRECTORY_SCAN");
-            if (source.scanDepth == RECURSIVE_SCAN && !"FILE".equals(source.unitType))
+            if (!hash && source.scanDepth == RECURSIVE_SCAN && !"FILE".equals(source.unitType))
                 throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "RECURSIVE_SCAN_REQUIRES_FILES");
             if (!Set.of("FILE", "PACKAGE_DIR").contains(source.unitType) || !Set.of("BASIC", "HASH").contains(source.validation)
                     || source.scanDepth < RECURSIVE_SCAN || source.scanDepth > 8 || source.stableObservations < 1
@@ -48,22 +50,29 @@ public class PullSettings {
             if (!Set.of("https", "http", "smb").contains(access.getScheme()) || access.getHost() == null
                     || access.getUserInfo() != null || access.getQuery() != null || access.getFragment() != null
                     || access.getRawPath().contains("..")) throw new IllegalArgumentException();
-            TransferSettings.Caller recipient = source.recipientId == null ? null : transfers.getCallers().get(source.recipientId);
             if (!managed && (recipient == null || !recipient.getEndpointIds().contains(endpoint.endpointId))) throw new IllegalArgumentException();
             if (source.taskType != null && !source.taskType.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,99}")) throw new IllegalArgumentException();
             var config = json.valueToTree(source);
             var result = (com.fasterxml.jackson.databind.node.ObjectNode) config;
-            result.remove("callerIds");
+            result.remove(List.of("callerIds", "targetRef", "targetSubdirectory"));
             if (source.taskType == null) result.remove("taskType");
             result.put("sourceId", id);
             result.put("accessBase", access.normalize().toASCIIString().replaceAll("/+$", ""));
-            result.put("localRoot", com.siwei.protocol.ControlledPaths.localDirectory(roots.getLocalRoots().get(source.targetRef)).toString());
+            result.put("localRoot", ControlledPaths.routeDirectory(source.localRoot, true).toString());
             result.put("remoteRoot", endpoint.readRoot);
             if (!managed && ConsoleQueryService.validNotification(recipient.getNotificationUrl())) result.put("notificationUrl", recipient.getNotificationUrl());
             return result;
         } catch (java.io.IOException | IllegalArgumentException | NullPointerException error) {
             throw TaskService.error(org.springframework.http.HttpStatus.BAD_REQUEST, "INVALID_PULL_CONFIG");
         }
+    }
+
+    static com.fasterxml.jackson.databind.node.ObjectNode forScanning(com.fasterxml.jackson.databind.node.ObjectNode stored) {
+        var config = stored.deepCopy();
+        for (String field : List.of("manifestName", "readyName")) if (config.hasNonNull(field)) config.putNull(field);
+        if ("HASH".equals(config.path("validation").asText()))
+            config.put(PullManifest.MARKER_MODE, true).put("unitType", "PACKAGE_DIR");
+        return config;
     }
 
     static boolean within(String path, String scope) {
@@ -83,7 +92,7 @@ public class PullSettings {
     }
 
     public static class Source {
-        private String endpointId, sourcePath, targetRef, recipientId, accessBase, taskType;
+        private String endpointId, sourcePath, localRoot, targetRef, recipientId, accessBase, taskType;
         private String unitType = "FILE", validation = "BASIC", filePattern = "*", manifestName, readyName;
         private int scanDepth, stableObservations = 3, observationSeconds = 60, acceptanceSeconds = 86400;
         private Integer minimumObservationSeconds;
@@ -96,6 +105,9 @@ public class PullSettings {
         public void setSourcePath(String v) { sourcePath = v; }
         public String getTargetRef() { return targetRef; }
         public void setTargetRef(String v) { targetRef = v; }
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        public String getLocalRoot() { return localRoot; }
+        public void setLocalRoot(String v) { localRoot = v; }
         public String getRecipientId() { return recipientId; }
         public void setRecipientId(String v) { recipientId = v; }
         public String getAccessBase() { return accessBase; }

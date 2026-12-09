@@ -116,7 +116,7 @@
                 </div>
                 <div class="kv-item">
                   <span class="kv-label">本地目标 / 接收方</span>
-                  <span class="kv-val" th:text="|${sd.targetRef} · ${sd.recipientId}|"></span>
+                  <span class="kv-val" th:text="|${sd.localRoot} · ${sd.recipientId}|"></span>
                 </div>
                 <div class="kv-item">
                   <span class="kv-label">就绪判定条件</span>
@@ -144,7 +144,7 @@
             </div>
             <div class="kv-item">
               <span class="kv-label">校验 / 目标 / 接收方</span>
-              <span class="kv-val" th:text="|${ui.validation(listener.validation)} · ${listener.targetRef} · ${listener.recipientId}|"></span>
+              <span class="kv-val" th:text="|${ui.validation(listener.validation)} · ${listener.localRoot} · ${listener.recipientId}|"></span>
             </div>
             <div class="kv-item kv-full">
               <span class="kv-label">就绪依据</span>

@@ -3,6 +3,7 @@ package com.siwei.endpoint;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
@@ -60,9 +61,8 @@ public class ProbeStore {
     }
 
     @Transactional
+    @Scheduled(fixedDelay = 30_000)
     public void recoverInterrupted() {
-        for (EndpointProbe p : probes.findByStatus("RUNNING")) {
-            p.status = "INTERRUPTED"; p.finishedAt = Instant.now(); p.details += "\nRESTART_REQUIRES_REVIEW";
-        }
+        probes.interruptExpired("\nPROBE_LEASE_EXPIRED_REQUIRES_REVIEW");
     }
 }

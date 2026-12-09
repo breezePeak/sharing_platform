@@ -54,16 +54,24 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
     }
 
     void connect(EndpointRevision config, String password) throws IOException {
+        String timeout = tlsControlPort == 0 ? "FTP_CONNECT_TIMEOUT" : "FTPS_TCP_CONNECT_TIMEOUT";
         try {
             ftp.connect(config.host, config.port);
             ftp.setSoTimeout(config.timeoutSeconds * 1000);
             require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "CONNECT");
+            timeout = "FTP_LOGIN_TIMEOUT";
             require(ftp.login(config.username, password), "AUTHENTICATION");
-            if (ftp instanceof ExplicitFtpsClient) ((ExplicitFtpsClient) ftp).protectDataChannel();
+            if (ftp instanceof ExplicitFtpsClient) {
+                timeout = "FTPS_DATA_PROTECTION_TIMEOUT";
+                ((ExplicitFtpsClient) ftp).protectDataChannel();
+            }
+            timeout = "FTP_SESSION_SETUP_TIMEOUT";
             require(ftp.setFileType(FTP.BINARY_FILE_TYPE), "BINARY_TYPE");
             if (config.passive) ftp.enterLocalPassiveMode(); else ftp.enterLocalActiveMode();
         } catch (IOException | RuntimeException e) {
             try { close(); } catch (IOException closing) { e.addSuppressed(closing); }
+            if (e instanceof SocketTimeoutException && !(e instanceof ExplicitFtpsClient.StageTimeout))
+                throw new ExplicitFtpsClient.StageTimeout(timeout, (SocketTimeoutException) e);
             throw e;
         }
     }
@@ -149,8 +157,8 @@ final class FtpRemoteFileClient extends ScopedRemoteClient {
     }
 
     private FTPFile[] listIncludingHidden(String path) throws IOException {
-        // Plain LIST and some MLSD implementations silently filter hidden entries.
-        ftp.setListHiddenFiles(true);
+        // Modern FileZilla includes hidden entries in LIST and treats options as part of the path.
+        ftp.setListHiddenFiles(!ftp.hasFeature("filezilla.wildcards"));
         try {
             FTPFile[] files = ftp.listFiles(path);
             require(FTPReply.isPositiveCompletion(ftp.getReplyCode()), "LIST_ALL");

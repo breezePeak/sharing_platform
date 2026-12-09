@@ -35,7 +35,6 @@ class ConsoleIT {
     private static final String SCHEMA = "console_it_" + UUID.randomUUID().toString().replace("-", "");
 
     @DynamicPropertySource static void properties(DynamicPropertyRegistry p) {
-        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
@@ -44,10 +43,83 @@ class ConsoleIT {
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate db;
     @Autowired com.siwei.transfer.TransferJpa transferDb;
+    @Autowired com.siwei.transfer.ConsoleQueryService console;
     @MockBean org.springframework.scheduling.TaskScheduler scheduler;
     @LocalServerPort int port;
 
     String endpoint, revision;
+
+    @Test void statisticsCountAllFilteredTasksAndSuccessfulBytesWithoutJoinMultiplication() throws Exception {
+        String push = taskAt("PUSH", "SUCCEEDED", "2026-11-29T16:00:00Z");
+        pushFile(push, "large.bin", 9007199254740993L);
+        pushFile(push, "small.bin", 7);
+        String pull = taskAt("PULL", "SUCCEEDED", "2026-11-30T16:00:00Z");
+        String reused = taskAt("PULL", "SUCCEEDED", "2026-11-30T16:00:01Z");
+        String key = id(), transfer = id();
+        db.update("INSERT INTO pull_delivery_key(delivery_key) VALUES (?)", key);
+        db.update("INSERT INTO pull_transfer(id,delivery_key,owner_task_id,endpoint_id,source_path,source_version,version_basis,version_strength,observation,config,status) "
+                + "VALUES (?,?,?,?,'/shared','v1','TEST','STRONG','{}','{}','PUBLISHED')", transfer, key, pull, endpoint);
+        db.update("INSERT INTO pull_file(transfer_id,relative_path,size_bytes) VALUES (?,'a.bin',256),(?,'b.bin',768)", transfer, transfer);
+        for (String task : new String[]{pull, reused}) {
+            db.update("INSERT INTO pull_task_unit(task_id,source_path,transfer_id) VALUES (?,'/shared',?)", task, transfer);
+            db.update("INSERT INTO pull_task_transfer(task_id,transfer_id) VALUES (?,?)", task, transfer);
+        }
+        db.update("INSERT INTO pull_task_unit(task_id,source_path,transfer_id) VALUES (?,'/alias',?)", pull, transfer);
+        String failed = taskAt("PUSH", "FAILED", "2026-11-30T16:00:00Z");
+        pushFile(failed, "failed.bin", 32768);
+        taskAt("PULL", "REJECTED", "2026-11-30T16:00:00Z");
+        taskAt("PULL", "WAITING_ACCEPTANCE", "2026-11-30T16:00:00Z");
+        taskAt("PULL", "NO_NEW_DATA", "2026-11-30T16:00:00Z");
+        for (int i = 0; i < 24; i++) taskAt("PUSH", "QUEUED", "2026-11-30T16:00:00Z");
+        String before = taskAt("PUSH", "SUCCEEDED", "2026-11-29T15:59:59Z");
+        String after = taskAt("PUSH", "SUCCEEDED", "2026-12-01T16:00:00Z");
+        pushFile(before, "before.bin", 9000);
+        pushFile(after, "after.bin", 9000);
+        var since = java.time.LocalDate.parse("2026-11-30");
+        var until = java.time.LocalDate.parse("2026-12-01");
+        var stats = console.statistics("", endpoint, "", since, until, "day");
+        assertThat(stats.summary.get("total")).isEqualByComparingTo("31");
+        assertThat(stats.summary.get("succeeded")).isEqualByComparingTo("3");
+        assertThat(stats.summary.get("failed")).isEqualByComparingTo("2");
+        assertThat(stats.summary.get("bytes")).isEqualByComparingTo("9007199254743048");
+        assertThat(stats.byType.get("PUSH").get("total")).isEqualByComparingTo("26");
+        assertThat(stats.byType.get("PULL").get("bytes")).isEqualByComparingTo("2048");
+        assertThat(stats.trend).hasSize(2);
+        assertThat(stats.trend.get(0).get("total")).isEqualTo(new java.math.BigDecimal("1"));
+        assertThat(stats.trend.get(1).get("total")).isEqualTo(new java.math.BigDecimal("30"));
+        for (String period : new String[]{"week", "month"}) {
+            var grouped = console.statistics("", endpoint, "", since, until, period);
+            assertThat(grouped.summary).isEqualTo(stats.summary);
+            assertThat(grouped.trend).hasSize(period.equals("week") ? 1 : 2);
+            assertThat(grouped.trend.get(0).get("bucket")).isEqualTo(period.equals("week") ? "2026-11-30" : "2026-11-01");
+        }
+        var pullStats = console.statistics("PULL", endpoint, "SUCCEEDED", since.minusDays(1), until.plusDays(1), "day");
+        assertThat(pullStats.summary.get("total")).isEqualByComparingTo("2");
+        assertThat(pullStats.summary.get("bytes")).isEqualByComparingTo("2048");
+        assertThat(pullStats.trend.get(0).get("total")).isEqualTo(java.math.BigDecimal.ZERO);
+        assertThat(console.statistics("", id(), "", since, until, "day").summary.get("total")).isZero();
+        var page = mvc.perform(get("/tasks").param("endpoint", endpoint).param("since", since.toString()).param("until", until.toString()))
+                .andExpect(status().isOk()).andReturn();
+        var doc = org.jsoup.Jsoup.parse(page.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertThat(doc.selectFirst("[data-stat-total]").text()).isEqualTo("31");
+        assertThat(doc.selectFirst("[data-stat-bytes]").text()).isEqualTo("9007199254743048 B");
+        assertThat(doc.select(".task-id-link")).hasSize(25);
+        var secondPage = mvc.perform(get("/tasks").param("endpoint", endpoint).param("since", since.toString()).param("until", until.toString()).param("page", "1"))
+                .andExpect(status().isOk()).andReturn();
+        assertThat(org.jsoup.Jsoup.parse(secondPage.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8))
+                .selectFirst("[data-stat-total]").text()).isEqualTo("31");
+    }
+
+    private String taskAt(String direction, String status, String created) {
+        String task = task(direction, status, status);
+        db.update("UPDATE transfer_task SET created_at=? WHERE id=?", java.sql.Timestamp.from(java.time.Instant.parse(created)), task);
+        return task;
+    }
+
+    private void pushFile(String task, String path, long bytes) {
+        db.update("INSERT INTO transfer_file(task_id,product_id,relative_path,size_bytes,sha256,source_modified_millis) "
+                + "VALUES (?,'p',?,?,repeat('a',64),0)", task, path, bytes);
+    }
 
     @BeforeEach void seed() {
         endpoint = id(); revision = id();
@@ -98,7 +170,8 @@ class ConsoleIT {
         int groupStart = page.indexOf("资源配置</span>");
         assertThat(groupStart).isNotNegative();
         String group = page.substring(groupStart, page.indexOf("</div>", groupStart));
-        assertThat(group).contains("href=\"/config/endpoints\"", "连接管理", "href=\"/config/routes\"", "路由配置", "aria-current=\"page\"");
+        assertThat(group).contains("href=\"/config/endpoints\"", "共享目录配置",
+                "href=\"/config/routes\"", "共享规则配置", "aria-current=\"page\"");
         assertThat(group.split("class=\"nav-link", -1)).hasSize(3);
         assertThat(page).contains("id=\"callbacks\"", "id=\"push-config\"", "id=\"pull-config\"",
                 "href=\"/config/routes/pull/new\"", "新增拉取配置");
@@ -161,35 +234,200 @@ class ConsoleIT {
 
     @Test void consolePagesAndTaskRefreshAreAccessibleWithoutLogin() throws Exception {
         String task = task("PULL", "WAITING_ACCEPTANCE", "WAITING_ACCEPTANCE");
-        for (String path : new String[]{"/services", "/config/endpoints", "/config/routes", "/tasks", "/tasks/" + task + "/status"}) {
+        for (String path : new String[]{"/services", "/services/activity", "/config/endpoints", "/config/routes", "/tasks", "/tasks/" + task + "/status"}) {
             mvc.perform(get(path)).andExpect(status().isOk())
                     .andExpect(header().doesNotExist("WWW-Authenticate"))
                     .andExpect(header().string("Cache-Control", "no-store"));
         }
     }
 
+    @Test void liveActivityOrdersAndPagesOpenTasksAndDropsEachTerminalState() throws Exception {
+        String pushing = taskAt("PUSH", "RUNNING", "2100-01-01T00:00:00Z");
+        pushFile(pushing, "sending.bin", 100);
+        db.update("UPDATE transfer_file SET effective_uploaded_bytes=40 WHERE task_id=?", pushing);
+        db.update("UPDATE transfer_task SET push_manifest_sha256=repeat('b',64),phase='TRANSFERRING',current_file='sending.bin' WHERE id=?", pushing);
+        String waiting = task("PULL", "WAITING_SOURCE", "WAITING_SOURCE");
+        String accepting = task("PULL", "WAITING_ACCEPTANCE", "WAITING_ACCEPTANCE");
+        String reconciling = task("PUSH", "RECONCILING", "RECONCILING");
+        var first = org.jsoup.Jsoup.parse(mvc.perform(get("/services")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertThat(first.selectFirst("#task-activity tbody a").attr("href")).isEqualTo("/tasks/" + pushing);
+        assertThat(first.selectFirst("#task-activity tbody tr").text()).contains("sending.bin", "40 B / 100 B", "传输中");
+        assertThat(first.selectFirst("#task-activity progress").attr("value")).isEqualTo("40");
+        mvc.perform(get("/services/activity").param("taskPage", "-1")).andExpect(status().isBadRequest());
+        for (int i = 0; i < 25; i++) task("PULL", "QUEUED", "QUEUED");
+        mvc.perform(get("/services/activity")).andExpect(content().string(containsString("taskPage=1")));
+        var activity = new StringBuilder();
+        for (int index = 0; index < 8; index++) {
+            var page = mvc.perform(get("/services/activity").param("taskPage", Integer.toString(index)))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+            activity.append(page);
+            if (page.contains("/tasks/" + reconciling)) break;
+        }
+        assertThat(activity.toString()).contains("/tasks/" + waiting, "/tasks/" + accepting, "/tasks/" + reconciling,
+                "总量待确认", "待平台验收", "发布待核对");
+        db.update("UPDATE transfer_task SET status='SUCCEEDED' WHERE id=?", pushing);
+        db.update("UPDATE transfer_task SET status='FAILED' WHERE id=?", waiting);
+        db.update("UPDATE transfer_task SET status='REJECTED' WHERE id=?", accepting);
+        db.update("UPDATE transfer_task SET status='NO_NEW_DATA' WHERE id=?", reconciling);
+        for (int index = 0; index < 8; index++) {
+            var page = console.activity(index, 0);
+            assertThat(page.get("liveTasks").toString()).doesNotContain(pushing, waiting, accepting, reconciling);
+            if (!Boolean.TRUE.equals(page.get("moreLiveTasks"))) break;
+        }
+    }
+
+    @Test void liveActivityPagesWaitingBatchesAndExcludesMissingAndOldRules() throws Exception {
+        String listener = id();
+        String prefix = "activity-batch-";
+        db.update("INSERT INTO pull_listener(id,name,enabled,period_seconds,initial_mode,revision,next_run_at) "
+                + "VALUES (?,'实时文件测试',false,60,'IMPORT_EXISTING',2,now())", listener);
+        db.update("INSERT INTO pull_listener_revision(listener_id,revision,endpoint_id,source_id,source_path,config) "
+                + "SELECT ?,v,?,'test','/in','{}' FROM generate_series(1,2) v", listener, endpoint);
+        db.update("INSERT INTO pull_candidate(candidate_key,source_id,source_path,observation,stable_count,observed_at) "
+                + "VALUES (?,'test','/in','{}',1,now())", listener);
+        db.update("INSERT INTO pull_listener_run(id,listener_id,revision,endpoint_revision_id,trigger_type,status,started_at,heartbeat_at,ended_at) "
+                + "SELECT concat(?,n),?,CASE WHEN n=28 THEN 1 ELSE 2 END,?,'MANUAL','SUCCEEDED',now(),now(),now()+n*interval '1 second' "
+                + "FROM generate_series(1,28) n", prefix, listener, revision);
+        db.update("INSERT INTO pull_listener_discovery(run_id,candidate_key,file_ordinal,relative_path,missing) "
+                + "SELECT concat(?,n),?,i,concat('file-',n,'-',i,'.bin'),n=27 "
+                + "FROM generate_series(1,28) n CROSS JOIN generate_series(1,4) i", prefix, listener);
+        String first = mvc.perform(get("/services/activity")).andExpect(status().isOk()).andReturn()
+                .getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        var doc = org.jsoup.Jsoup.parse(first);
+        assertThat(doc.select("#discovery-activity tbody tr")).hasSize(25);
+        assertThat(doc.selectFirst("#discovery-activity tbody tr").text()).contains("4 个文件", "file-26-1.bin", "file-26-3.bin")
+                .doesNotContain("file-26-4.bin");
+        assertThat(first).contains("discoveryPage=1").doesNotContain(prefix + "27", prefix + "28");
+        mvc.perform(get("/services/activity").param("discoveryPage", "1")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("file-1-1.bin")));
+        db.update("UPDATE pull_listener SET archived=true WHERE id=?", listener);
+        mvc.perform(get("/services/activity")).andExpect(status().isOk())
+                .andExpect(content().string(containsString("本页暂无等待生成拉取任务的文件")));
+    }
+
     @Test @EnabledIfEnvironmentVariable(named = "TEST_BROWSER_EXE", matches = ".+")
     void chromiumRendersTheLiveConsoleAndStatusEndpoint() throws Exception {
         String task = task("PULL", "WAITING_ACCEPTANCE", "WAITING_ACCEPTANCE");
-        assertThat(chromiumPage("/tasks/" + task, "task", 1200)).contains("下载及技术检查通过，待平台验收",
-                "data-task-summary", "/tasks/" + task + "/status", "/js/task-refresh.js");
-        assertThat(chromiumPage("/config/pull", "routes-mobile", 390)).contains("id=\"callbacks\"", "id=\"push-config\"",
+        var today = java.time.LocalDate.now(com.siwei.transfer.TaskStatistics.ZONE);
+        String success = taskAt("PUSH", "SUCCEEDED", today.minusDays(3).atTime(12, 0).atZone(com.siwei.transfer.TaskStatistics.ZONE).toInstant().toString());
+        pushFile(success, "shared.bin", 1572864);
+        taskAt("PUSH", "FAILED", today.minusDays(5).atTime(12, 0).atZone(com.siwei.transfer.TaskStatistics.ZONE).toInstant().toString());
+        assertThat(chromiumPage("/tasks/" + task, "task", 1200, null)).contains("下载及技术检查通过，待平台验收",
+                "data-task-summary", "/tasks/" + task + "/status", "/js/task-refresh-");
+        String active = taskAt("PUSH", "RUNNING", "2100-01-01T00:00:00Z");
+        pushFile(active, "live-sample.bin", 100);
+        db.update("UPDATE transfer_task SET push_manifest_sha256=repeat('b',64),phase='TRANSFERRING',current_file='live-sample.bin' WHERE id=?", active);
+        assertThat(chromiumPage("/services", "activity-mobile", 390, active)).contains(
+                "正在进行的任务", "等待生成拉取任务的文件", "/services/activity", "/js/task-refresh-", "40 B / 100 B");
+        assertThat(chromiumPage("/config/pull", "routes-mobile", 390, null)).contains("id=\"callbacks\"", "id=\"push-config\"",
                 "id=\"pull-config\"", "新增拉取配置");
+        for (int width : new int[]{1440, 390}) {
+            String html = chromiumPage("/tasks?endpoint=" + endpoint, "statistics-" + width, width, null);
+            var doc = org.jsoup.Jsoup.parse(html);
+            assertThat(doc.select("[data-stat-chart] svg")).hasSize(2);
+            assertThat(doc.select("[data-stat-chart] svg polyline")).hasSize(4);
+            assertThat(doc.select("[data-stat-chart] svg [tabindex=0]")).hasSize(60);
+            assertThat(doc.select("[data-trend-row]")).hasSize(30);
+            assertThat(doc.select("[data-stat-chart] svg polyline").eachAttr("points"))
+                    .allMatch(points -> !points.contains("NaN") && !points.contains("Infinity"));
+        }
     }
 
-    private String chromiumPage(String path, String name, int width) throws Exception {
+    private String chromiumPage(String path, String name, int width, String activityTask) throws Exception {
         Path target = Path.of("target").toAbsolutePath();
         Path output = target.resolve("console-browser-" + name + ".html"), errors = target.resolve("console-browser-" + name + ".log");
         Path profile = Files.createTempDirectory(target, "console-chrome-");
         Process browser = new ProcessBuilder(System.getenv("TEST_BROWSER_EXE"), "--headless=new", "--no-first-run", "--disable-gpu",
                 "--disable-background-networking", "--no-proxy-server", "--disable-breakpad", "--user-data-dir=" + profile,
-                "--window-size=" + width + ",900", "--dump-dom", "http://127.0.0.1:" + port + path)
+                "--remote-debugging-port=0", "about:blank")
                 .redirectOutput(output.toFile()).redirectError(errors.toFile()).start();
         try {
-            assertThat(browser.waitFor(40, TimeUnit.SECONDS)).isTrue();
-            assertThat(browser.exitValue()).isZero();
-            return Files.readString(output);
+            Path activePort = profile.resolve("DevToolsActivePort");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (!Files.exists(activePort) && System.nanoTime() < deadline) Thread.sleep(50);
+            assertThat(Files.exists(activePort)).isTrue();
+            String debugOrigin = "http://127.0.0.1:" + Files.readAllLines(activePort).get(0);
+            var client = java.net.http.HttpClient.newHttpClient();
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            var pages = mapper.readTree(client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(debugOrigin + "/json/list")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString()).body());
+            var cdp = new BrowserCommands();
+            var socket = client.newWebSocketBuilder().buildAsync(java.net.URI.create(pages.get(0).get("webSocketDebuggerUrl").asText()), cdp).get(5, TimeUnit.SECONDS);
+            try {
+                cdp.call(socket, "Emulation.setDeviceMetricsOverride", java.util.Map.of("width", width,
+                        "height", name.startsWith("statistics-") ? 2600 : 900, "deviceScaleFactor", 1, "mobile", false));
+                cdp.call(socket, "Page.navigate", java.util.Map.of("url", "http://127.0.0.1:" + port + path));
+                awaitBrowser(cdp, socket, "document.readyState === 'complete' && !!document.querySelector('.app-shell')");
+                String taskLink = null;
+                if (activityTask != null) {
+                    long firstLoad = cdp.call(socket, "Runtime.evaluate", java.util.Map.of("expression", "Math.floor(performance.timeOrigin)",
+                            "returnByValue", true)).path("result").path("value").asLong();
+                    cdp.call(socket, "Page.reload", java.util.Map.of("ignoreCache", false));
+                    taskLink = "document.querySelector(\"#task-activity a[href^='/tasks/" + activityTask + "']\")";
+                    awaitBrowser(cdp, socket, "performance.timeOrigin > " + (firstLoad + 1)
+                            + " && " + taskLink + "?.closest('tr').querySelector('progress')?.value === 0");
+                    db.update("UPDATE transfer_file SET effective_uploaded_bytes=40 WHERE task_id=?", activityTask);
+                    awaitBrowser(cdp, socket, taskLink + "?.closest('tr').querySelector('progress')?.value === 40");
+                }
+                var layout = cdp.call(socket, "Runtime.evaluate", java.util.Map.of("expression",
+                        "({html:document.documentElement.outerHTML,width:innerWidth,scrollWidth:document.documentElement.scrollWidth})", "returnByValue", true))
+                        .path("result").path("value");
+                assertThat(layout.path("width").asInt()).isEqualTo(width);
+                if (name.startsWith("statistics-") || activityTask != null) assertThat(layout.path("scrollWidth").asInt()).isLessThanOrEqualTo(width);
+                String html = layout.path("html").asText();
+                Files.writeString(output, html);
+                var screenshot = cdp.call(socket, "Page.captureScreenshot", java.util.Map.of("format", "png", "captureBeyondViewport", false));
+                Files.write(target.resolve("console-browser-" + name + ".png"), java.util.Base64.getDecoder().decode(screenshot.get("data").asText()));
+                if (taskLink != null) {
+                    cdp.call(socket, "Runtime.evaluate", java.util.Map.of("expression", taskLink + ".click()"));
+                    awaitBrowser(cdp, socket, "location.pathname.startsWith('/tasks/" + activityTask
+                            + "') && !!document.querySelector('[data-task-summary]')");
+                }
+                return html;
+            } finally { socket.abort(); }
         } finally { if (browser.isAlive()) browser.destroyForcibly(); }
+    }
+
+    private static void awaitBrowser(BrowserCommands cdp, java.net.http.WebSocket socket, String condition) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            var result = cdp.call(socket, "Runtime.evaluate", java.util.Map.of("expression", condition, "returnByValue", true));
+            if (result.path("result").path("value").asBoolean()) return;
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Browser condition did not hold: " + condition);
+    }
+
+    /** CDP viewport emulation avoids Chrome's minimum native window width on Windows. */
+    private static class BrowserCommands implements java.net.http.WebSocket.Listener {
+        final java.util.concurrent.BlockingQueue<String> messages = new java.util.concurrent.LinkedBlockingQueue<>();
+        final StringBuilder fragments = new StringBuilder();
+        final com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        int id;
+
+        @Override public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket socket, CharSequence text, boolean last) {
+            fragments.append(text);
+            if (last) { messages.add(fragments.toString()); fragments.setLength(0); }
+            socket.request(1);
+            return null;
+        }
+
+        com.fasterxml.jackson.databind.JsonNode call(java.net.http.WebSocket socket, String method, java.util.Map<String, Object> params) throws Exception {
+            int request = ++id;
+            socket.sendText(mapper.writeValueAsString(java.util.Map.of("id", request, "method", method, "params", params)), true).get(5, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                String message = messages.poll(1, TimeUnit.SECONDS);
+                if (message == null) continue;
+                var response = mapper.readTree(message);
+                if (response.path("id").asInt() == request) {
+                    assertThat(response.has("error")).as(method + ": " + response).isFalse();
+                    return response.get("result");
+                }
+            }
+            throw new AssertionError("Browser command timed out: " + method);
+        }
     }
 
     private String task(String direction, String status, String phase) {

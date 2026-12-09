@@ -22,8 +22,29 @@ public class TransferController {
     public ResponseEntity<Map<String, List<Map<String, String>>>> pushEndpoints(
             @RequestHeader(value = CALLER_HEADER, required = false) String callerId,
             @RequestParam(required = false) String sourceCode) {
+        service.resolveOptionalCaller(callerId);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .body(Map.of("endpoints", service.pushEndpoints(service.resolveCaller(callerId), sourceCode)));
+                .body(Map.of("endpoints", service.pushEndpoints(sourceCode)));
+    }
+
+    @GetMapping("/transfers/push-product-types")
+    public ResponseEntity<Map<String, Object>> pushProductTypes(
+            @RequestHeader(value = CALLER_HEADER, required = false) String callerId) {
+        String caller = service.resolveOptionalCaller(callerId);
+        var body = new java.util.LinkedHashMap<String, Object>();
+        if (caller != null) body.put("callerId", caller);
+        body.put("productTypes", service.pushProductTypes());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(body);
+    }
+
+    @GetMapping("/transfers/push-source-tree")
+    public ResponseEntity<Map<String, Object>> pushSourceTree(
+            @RequestHeader(value = CALLER_HEADER, required = false) String callerId,
+            @RequestParam(required = false) String sourceCode, @RequestParam(defaultValue = "") String path,
+            @RequestParam(defaultValue = "true") boolean recursive) {
+        service.resolveOptionalCaller(callerId);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(service.pushSourceTree(sourceCode, path, recursive));
     }
 
     @PostMapping(value = "/transfers/tasks", consumes = MediaType.APPLICATION_JSON_VALUE)

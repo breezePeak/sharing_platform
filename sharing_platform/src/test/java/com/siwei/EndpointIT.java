@@ -34,13 +34,11 @@ class EndpointIT {
     private static final String PASSWORD = TestDatabase.require(System.getenv(), "TEST_DB_PASSWORD");
     private static final String SCHEMA = "endpoint_it_" + UUID.randomUUID().toString().replace("-", "");
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
-        TestCredentialKeys.register(p);
         p.add("spring.datasource.url", () -> URL); p.add("spring.datasource.username", () -> USER);
         p.add("spring.datasource.password", () -> PASSWORD); p.add("spring.datasource.hikari.schema", () -> SCHEMA);
         p.add("spring.flyway.default-schema", () -> SCHEMA);
     }
     @Autowired EndpointService service;
-    @Autowired EndpointSettings endpointSettings;
     @Autowired EndpointRepository endpoints;
     @Autowired EndpointRevisionRepository revisions;
     @Autowired EndpointProbeRepository probes;
@@ -265,7 +263,7 @@ class EndpointIT {
         String[] args = {"--server.port=0", "--spring.datasource.url=" + URL, "--spring.datasource.username=" + USER,
                 "--spring.datasource.password=" + PASSWORD, "--spring.datasource.hikari.schema=" + SCHEMA,
                 "--spring.flyway.default-schema=" + SCHEMA};
-        try (var context = new SpringApplicationBuilder(App.class).profiles("test").properties(TestCredentialKeys.properties()).run(args)) {
+        try (var context = new SpringApplicationBuilder(App.class).profiles("test").run(args)) {
             EndpointService restarted = context.getBean(EndpointService.class);
             assertThat(restarted.current(id).revision).isEqualTo(5);
             assertThat(restarted.current(id).name).isEqualTo("retained with blank password");
@@ -290,8 +288,6 @@ class EndpointIT {
             assertThatThrownBy(() -> service.save(null, f)).isInstanceOf(IllegalArgumentException.class);
             f.fingerprint = server.fingerprint; f.readTestFile = "../escape";
             assertThatThrownBy(() -> service.save(null, f)).isInstanceOf(IllegalArgumentException.class);
-            f.readTestFile = "sample.bin"; f.localTargetRef = "unconfigured-root";
-            assertThatThrownBy(() -> service.save(null, f)).isInstanceOf(IllegalArgumentException.class);
         }
     }
 
@@ -305,7 +301,12 @@ class EndpointIT {
             store.finish(p);
             assertThat(probes.findById(p.id).orElseThrow().status).isEqualTo("TIMED_OUT");
             assertThat(probes.findById(p.id).orElseThrow().residuals).isNotEmpty();
-            EndpointProbe interrupted = store.create(id, 1); store.recoverInterrupted();
+            EndpointProbe interrupted = store.create(id, 1);
+            store.recoverInterrupted();
+            assertThat(probes.findById(interrupted.id).orElseThrow().status).isEqualTo("RUNNING");
+            interrupted.startedAt = java.time.Instant.now().minusSeconds(600);
+            probes.saveAndFlush(interrupted);
+            store.recoverInterrupted();
             assertThat(probes.findById(interrupted.id).orElseThrow().status).isEqualTo("INTERRUPTED");
         }
     }
@@ -335,11 +336,10 @@ class EndpointIT {
     }
 
     @Test void pullDirectoryFormPreservesConnectionCredentialsAndLegacyPushScope() throws Exception {
-        endpointSettings.getLocalRoots().put("directory-test", root.toString());
         var form = new EndpointForm();
         form.name = "Separated configuration"; form.host = "127.0.0.1";
         form.username = "tester"; form.password = "fixture-only"; form.isolatedFtpRoot = true;
-        form.writeRoot = "/out"; form.probeDirectory = "probe"; form.localSourceRef = "directory-test";
+        form.writeRoot = "/out"; form.probeDirectory = "probe";
         String id = service.save(null, form);
         assertThat(service.current(id).readRoot).isNull();
         assertThat(service.current(id).writeRoot).isEqualTo("/out");
@@ -348,10 +348,10 @@ class EndpointIT {
         var session = (MockHttpSession) page.getRequest().getSession(false);
         String csrf = (String) session.getAttribute(EndpointCsrfFilter.TOKEN);
         String pull = "/config/pull/directories/" + id;
-        mvc.perform(get(pull)).andExpect(status().isOk()).andExpect(content().string(containsString("本地落地目录")))
+        mvc.perform(get(pull)).andExpect(status().isOk()).andExpect(content().string(not(containsString("本地落地目录"))))
                 .andExpect(content().string(containsString("href=\"/config/routes#pull-config\"")));
         mvc.perform(post(pull).session(session).param("_csrf", csrf).param("revision", "1").param("remoteRoot", "/in")
-                .param("probePath", "sample.bin").param("localRoot", "directory-test"))
+                .param("probePath", "sample.bin"))
                 .andExpect(redirectedUrl("/config/routes#pull-config"));
         mvc.perform(post("/config/endpoints/" + id).session(session).param("_csrf", csrf).param("revision", "2")
                 .param("name", "Renamed connection").param("host", "127.0.0.1").param("username", "tester")
@@ -360,8 +360,6 @@ class EndpointIT {
         assertThat(saved.name).isEqualTo("Renamed connection");
         assertThat(saved.readRoot).isEqualTo("/in");
         assertThat(saved.writeRoot).isEqualTo("/out");
-        assertThat(saved.localSourceRef).isEqualTo("directory-test");
-        assertThat(saved.localTargetRef).isEqualTo("directory-test");
         assertThat(cipher.decrypt(saved)).isEqualTo("fixture-only");
     }
 

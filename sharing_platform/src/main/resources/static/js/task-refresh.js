@@ -32,7 +32,22 @@ for (const panel of document.querySelectorAll("[data-status-url]")) {
             if (request !== operation) return;
             warning.hidden = true;
             if (refreshWhile && summary.matches(refreshWhile)) return;
-            panel.querySelector(selector).replaceWith(document.importNode(summary, true));
+            const current = panel.querySelector(selector);
+            if (current.isEqualNode(summary)) return;
+
+            const focused = document.activeElement;
+            const focusedLink = focused && current.contains(focused) ? focused.getAttribute("href") : null;
+            const scrollOffsets = new Map(Array.from(current.querySelectorAll("[data-refresh-scroll]"),
+                table => [table.dataset.refreshScroll, table.scrollLeft]));
+            const updated = document.importNode(summary, true);
+            current.replaceWith(updated);
+            updated.querySelectorAll("[data-refresh-scroll]").forEach(table => {
+                table.scrollLeft = scrollOffsets.get(table.dataset.refreshScroll) || 0;
+            });
+            if (focusedLink) {
+                const link = Array.from(updated.querySelectorAll("a[href]")).find(item => item.getAttribute("href") === focusedLink);
+                if (link || updated.hasAttribute("tabindex")) (link || updated).focus({ preventScroll: true });
+            }
         } catch {
             if (request === operation) warning.hidden = false;
         } finally {

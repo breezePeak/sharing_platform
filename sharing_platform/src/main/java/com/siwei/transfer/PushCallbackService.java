@@ -10,9 +10,9 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class PushCallbackService {
     private final PullStore db;
-    private final TransferSettings transfers;
+    private final TransferCallers registry;
 
-    public PushCallbackService(PullStore db, TransferSettings transfers) { this.db = db; this.transfers = transfers; }
+    public PushCallbackService(PullStore db, TransferCallers registry) { this.db = db; this.registry = registry; }
 
     Paths paths(String caller) {
         var rows = db.rows("SELECT * FROM push_callback WHERE caller_id=?", caller);
@@ -32,7 +32,7 @@ public class PushCallbackService {
     }
 
     public List<String> centerCandidates() {
-        return transfers.getCallers().entrySet().stream()
+        return registry.all().entrySet().stream()
                 .filter(entry -> !registeredCenterOrigin(entry.getValue()).isEmpty())
                 .map(Map.Entry::getKey).sorted().collect(java.util.stream.Collectors.toList());
     }
@@ -136,7 +136,7 @@ public class PushCallbackService {
     }
 
     private TransferSettings.Caller requireCaller(String caller) {
-        var config = transfers.getCallers().get(caller);
+        var config = registry.all().get(caller);
         if (config == null || caller.length() > 100) throw TaskService.error(HttpStatus.NOT_FOUND, "CALLER_NOT_CONFIGURED");
         return config;
     }

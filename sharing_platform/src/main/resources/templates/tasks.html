@@ -7,6 +7,7 @@
   <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
   <link rel="stylesheet" th:href="@{/css/app.css}">
   <script defer th:src="@{/js/console.js}"></script>
+  <script defer th:src="@{/js/task-statistics.js}"></script>
 </head>
 <body>
 <div class="app-shell">
@@ -38,9 +39,9 @@
       <!-- 单行紧凑筛选栏 -->
       <form method="get" class="filter-bar" th:action="@{/tasks}">
         <div class="filter-field">
-          <label for="filter-direction">传输方向</label>
+          <label for="filter-direction">任务类型</label>
           <select id="filter-direction" name="direction">
-            <option value="">全部方向</option>
+            <option value="">全部类型</option>
             <option value="PUSH" th:selected="${direction == 'PUSH'}">推送 (PUSH)</option>
             <option value="PULL" th:selected="${direction == 'PULL'}">拉取 (PULL)</option>
           </select>
@@ -65,13 +66,22 @@
         </div>
 
         <div class="filter-field">
-          <label for="filter-since">起始日期（UTC）</label>
-          <input id="filter-since" type="date" name="since" th:value="${since}">
+          <label for="filter-since">起始日期（北京时间）</label>
+          <input id="filter-since" type="date" name="since" th:value="${since}" required min="0001-01-01" max="9999-12-31">
         </div>
 
         <div class="filter-field">
-          <label for="filter-until">截止日期（UTC）</label>
-          <input id="filter-until" type="date" name="until" th:value="${until}">
+          <label for="filter-until">截止日期（北京时间）</label>
+          <input id="filter-until" type="date" name="until" th:value="${until}" required min="0001-01-01" max="9999-12-31">
+        </div>
+
+        <div class="filter-field">
+          <label for="filter-period">统计周期</label>
+          <select id="filter-period" name="period">
+            <option value="day" th:selected="${period == 'day'}">按日</option>
+            <option value="week" th:selected="${period == 'week'}">按周（周一开始）</option>
+            <option value="month" th:selected="${period == 'month'}">按月</option>
+          </select>
         </div>
 
         <div class="filter-actions">
@@ -79,6 +89,8 @@
           <a class="btn btn-secondary" th:href="@{/tasks}">重置</a>
         </div>
       </form>
+
+      <section th:replace="~{task-statistics :: panel}"></section>
 
       <!-- 空状态 -->
       <section class="empty-state" th:if="${#lists.isEmpty(rows)}">
@@ -141,7 +153,7 @@
                 <td>
                   <div class="cell-inline">
                     <span class="badge badge-dot"
-                          th:classappend="${ui.taskTone(task.status, task.acceptance_status, task.notices.pending)}"
+                          th:classappend="${ui.taskTone(task.status, task.acceptance_status, task.notices.pending_legacy)}"
                           th:text="${ui.taskDisplay(task.display)}">状态</span>
                     <span class="cell-inline-sub" th:text="${ui.phase(task.phase)}">阶段</span>
                   </div>
@@ -176,9 +188,9 @@
         <span class="num" th:text="|第 ${page + 1} 页|">第 1 页</span>
         <div class="btn-group">
           <a class="btn btn-secondary btn-sm" th:if="${page > 0}"
-             th:href="@{/tasks(page=${page - 1},direction=${direction},endpoint=${endpoint},status=${status},since=${since},until=${until})}">上一页</a>
+             th:href="@{/tasks(page=${page - 1},direction=${direction},endpoint=${endpoint},status=${status},since=${since},until=${until},period=${period})}">上一页</a>
           <a class="btn btn-secondary btn-sm" th:if="${more}"
-             th:href="@{/tasks(page=${page + 1},direction=${direction},endpoint=${endpoint},status=${status},since=${since},until=${until})}">下一页</a>
+             th:href="@{/tasks(page=${page + 1},direction=${direction},endpoint=${endpoint},status=${status},since=${since},until=${until},period=${period})}">下一页</a>
         </div>
       </nav>
     </main>

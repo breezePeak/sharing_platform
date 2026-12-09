@@ -8,6 +8,7 @@ public class Task {
     @com.fasterxml.jackson.annotation.JsonIgnore String xmlCompletionUrl, xmlType;
     @com.fasterxml.jackson.annotation.JsonIgnore String pushDeliveryPathBase;
     @com.fasterxml.jackson.annotation.JsonIgnore boolean schedulerPull;
+    @com.fasterxml.jackson.annotation.JsonIgnore List<String> selectedFiles = Collections.emptyList();
     public String taskRecordId, callerId, taskId, entryType, direction, endpointId, endpointRevisionId;
     public String canonicalRequest, executionStatus, phase, acceptanceStatus, errorType, errorDetail;
     public String triggerType, listenerId;

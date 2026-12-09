@@ -18,6 +18,10 @@ public class RemoteFileClientFactory {
         this.cipher = cipher; timer.setRemoveOnCancelPolicy(true);
     }
 
+    public static String readSftpHostFingerprint(String host, int port) throws IOException {
+        return SftpRemoteFileClient.readHostFingerprint(host, port);
+    }
+
     public RemoteFileClient connect(EndpointRevision config) throws IOException {
         return connect(config, client -> {}, true);
     }

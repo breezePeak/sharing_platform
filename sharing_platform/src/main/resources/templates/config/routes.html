@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>路由配置 · 应急数据共享平台</title>
   <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
-  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <link rel="stylesheet" th:href="@{/css/app.css(v=202612081830)}">
   <script defer th:src="@{/js/console.js}"></script>
 </head>
 <body>
@@ -71,18 +71,16 @@
           <table class="data-table table-single-line">
             <thead>
               <tr>
-                <th>调用方</th>
-                <th>任务单 type</th>
+                <th>任务单类型</th>
                 <th>启停 / 版本</th>
                 <th>目标连接</th>
                 <th>本地源目录</th>
-                <th>FTP 目标目录</th>
+                <th>远程目标目录</th>
                 <th class="col-right">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr th:each="route : ${routes}">
-                <td th:text="${route.caller}"></td>
                 <td><code th:text="${route.type}"></code></td>
                 <td><div class="cell-inline">
                   <span class="badge badge-dot"
@@ -94,14 +92,16 @@
                 <td><code th:text="${route.source}"></code></td>
                 <td><code th:text="${route.target}"></code></td>
                 <td class="col-right">
-                  <a class="btn btn-secondary btn-sm" th:href="@{/config/push/routes/edit(caller=${route.caller},type=${route.type})}">编辑</a>
+                  <button type="button" class="btn btn-secondary btn-sm"
+                          data-row-test
+                          th:attr="data-test-url=@{/config/push/routes/test},data-test-param='type',data-test-value=${route.type},data-test-title=|推送配置测试 · ${route.type}|">测试</button>
+                  <a class="btn btn-secondary btn-sm" th:href="@{/config/push/routes/edit(type=${route.type})}">编辑</a>
                   <form class="inline-form" method="post" th:id="|archive-push-${routeStat.index}|" th:action="@{/config/push/routes/archive}">
                     <input type="hidden" name="_csrf" th:value="${csrfToken}">
-                    <input type="hidden" name="caller" th:value="${route.caller}">
                     <input type="hidden" name="type" th:value="${route.type}">
                     <input type="hidden" name="editVersion" th:value="${route.editVersion}">
                     <button type="submit" class="btn btn-secondary btn-sm" th:attr="data-confirm-form=|archive-push-${routeStat.index}|"
-                            data-confirm-title="删除推送路由" data-confirm-message="删除后，此调用方与任务类型的绑定将停止接收新任务。"
+                            data-confirm-title="删除推送路由" data-confirm-message="删除后，此任务单类型将无法提交新的推送任务。"
                             data-confirm-label="删除">删除</button>
                   </form>
                 </td>
@@ -116,5 +116,15 @@
   </div>
 </div>
 <dialog th:replace="~{fragments :: confirmModal}"></dialog>
+<dialog id="route-test-dialog" class="modal-dialog route-test-dialog" aria-labelledby="route-test-dialog-title"
+        th:attr="data-csrf=${csrfToken}">
+  <div class="modal-header">
+    <h3 id="route-test-dialog-title" data-route-test-title>路由测试结果</h3>
+  </div>
+  <div class="modal-body" data-route-test-body></div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-primary" data-route-test-close>关闭</button>
+  </div>
+</dialog>
 </body>
 </html>

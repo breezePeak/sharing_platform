@@ -57,7 +57,7 @@
             <div class="status-banner">
               <div class="status-banner-main">
                 <span class="badge badge-dot"
-                      th:classappend="${ui.taskTone(task.status, task.acceptance_status, task.notices.pending)}"
+                      th:classappend="${ui.taskTone(task.status, task.acceptance_status, task.notices.pending_legacy)}"
                       th:text="${ui.taskStatus(task.status)}">执行中</span>
                 <h2 class="status-headline" th:text="${ui.taskDisplay(task.display)}">状态结论</h2>
               </div>
@@ -89,7 +89,7 @@
               </div>
 
               <div class="metric-tile">
-                <span class="metric-tile-label">通知与闭环</span>
+                <span class="metric-tile-label">回调通知</span>
                 <span class="metric-tile-value"
                       th:text="${task.notices.total == 0 ? '暂无通知' : (task.notices.pending == 0 ? '已全部确认' : '待确认 ' + task.notices.pending + '/' + task.notices.total)}"></span>
                 <span class="metric-tile-sub"
@@ -390,13 +390,13 @@
                 <td>
                   <div class="btn-group">
                     <span class="badge tone-neutral" th:text="${ui.noticeKind(row.kind)}"></span>
-                    <strong th:text="${ui.noticeEvent(row.event)}"></strong>
+                    <strong th:text="${row.center_notice ? (row.event == 'PRECHECK' ? 'doAsk（预检结果）' : 'doComplete（执行结果）') : ui.noticeEvent(row.event)}"></strong>
                   </div>
                 </td>
                 <td>
                   <span class="badge badge-dot"
                         th:classappend="${ui.tone(row.status)}"
-                        th:text="${ui.noticeStatus(row.status)}"></span>
+                        th:text="${row.center_notice && row.status == 'ACKED' ? '已送达' : ui.noticeStatus(row.status)}"></span>
                   <div class="cell-sub" th:if="${row.kind == 'NOTICE'}" th:text="|发送尝试 ${row.attempts} 次|"></div>
                 </td>
                 <td>
@@ -408,11 +408,11 @@
                 </td>
                 <td class="col-right">
                   <form method="post" class="inline-form"
-                        th:if="${row.kind == 'NOTICE' && (row.status == 'NEEDS_ATTENTION' || row.status == 'RETRY_WAIT' || (row.event == 'PRECHECK' && row.status == 'ACKED' && !row.resent))}"
+                        th:if="${row.retryable}"
                         th:action="@{/tasks/{id}/notifications/{notice}/resend(id=${task.id},notice=${row.id})}">
                     <input type="hidden" name="_csrf" th:value="${csrfToken}">
                     <input type="hidden" name="nonce" th:value="${operationNonce}">
-                    <button type="submit" class="btn btn-secondary btn-sm" th:text="${row.event == 'PRECHECK' ? '重发 doAsk' : '补发原通知'}">补发原通知</button>
+                    <button type="submit" class="btn btn-secondary btn-sm" th:text="${row.center_notice ? '重试' : (row.event == 'PRECHECK' ? '重发 doAsk' : '补发原通知')}">补发原通知</button>
                   </form>
                 </td>
               </tr>

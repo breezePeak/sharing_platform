@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN" xmlns:th="http://www.thymeleaf.org">
+<body>
+<section th:fragment="panel" class="task-statistics" aria-labelledby="statistics-heading" data-task-statistics>
+  <div class="statistics-heading">
+    <h2 id="statistics-heading">任务统计</h2>
+    <span class="cell-inline-sub" th:text="|${since} 至 ${until} · 北京时间 · ${period == 'day' ? '按日' : (period == 'week' ? '按周' : '按月')}|">统计范围</span>
+  </div>
+  <p class="statistics-note">按创建时间归入周期，统计筛选范围内全部任务的当前结果，不受分页影响。成功为已完成，失败含执行失败及已拒绝；其余状态仅计入总量。</p>
+  <div class="kpi-grid">
+    <article class="kpi-card">
+      <div class="kpi-top">任务总量</div>
+      <div class="kpi-value num" data-stat-total th:text="${statistics.summary.total}">0</div>
+      <div class="kpi-foot">全部匹配任务</div>
+    </article>
+    <article class="kpi-card">
+      <div class="kpi-top">成功数量</div>
+      <div class="kpi-value num" data-stat-succeeded th:text="${statistics.summary.succeeded}">0</div>
+      <div class="kpi-foot">已完成共享的任务</div>
+    </article>
+    <article class="kpi-card">
+      <div class="kpi-top">失败数量</div>
+      <div class="kpi-value num" data-stat-failed th:text="${statistics.summary.failed}">0</div>
+      <div class="kpi-foot">执行失败 / 已拒绝</div>
+    </article>
+    <article class="kpi-card">
+      <div class="kpi-top">同步数据量</div>
+      <div class="kpi-value num" th:text="${ui.bytes(statistics.summary.bytes)}">0 B</div>
+      <div class="kpi-foot mono" data-stat-bytes th:text="|${ui.exactBytes(statistics.summary.bytes)} B|">0 B</div>
+    </article>
+  </div>
+  <p class="statistics-note">同步量为成功任务的文件大小之和，同一交付被多个成功任务复用时分别计入，表示业务数据量。历史周期数值会随任务状态变化。</p>
+  <div class="statistics-charts">
+    <section class="card statistics-chart-card" aria-labelledby="task-trend-heading">
+      <h3 id="task-trend-heading">任务数量趋势</h3>
+      <div class="statistics-legend" aria-label="图例">
+        <span class="series-total">任务总量</span><span class="series-succeeded">成功数量</span><span class="series-failed">失败数量</span>
+      </div>
+      <div data-stat-chart="counts" hidden></div>
+      <p class="statistics-note" th:if="${statistics.summary.total == 0}">所选范围暂无任务</p>
+      <noscript><p class="statistics-note">图表需要 JavaScript，请展开下方趋势数据表查看完整统计。</p></noscript>
+    </section>
+    <section class="card statistics-chart-card" aria-labelledby="bytes-trend-heading">
+      <h3 id="bytes-trend-heading">同步数据量趋势</h3>
+      <div class="statistics-legend"><span class="series-bytes">成功任务同步量</span></div>
+      <div data-stat-chart="bytes" hidden></div>
+      <p class="statistics-note" th:if="${statistics.summary.total == 0}">所选范围暂无任务</p>
+      <noscript><p class="statistics-note">图表需要 JavaScript，请展开下方趋势数据表查看完整统计。</p></noscript>
+    </section>
+  </div>
+  <section class="card" aria-labelledby="type-summary-heading">
+    <div class="card-header"><h3 id="type-summary-heading" class="card-title">任务类型对比</h3></div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th scope="col">任务类型</th><th scope="col">任务总量</th><th scope="col">成功数量</th><th scope="col">失败数量</th><th scope="col">同步数据量</th></tr></thead>
+        <tbody>
+          <tr th:each="type : ${statistics.byType}">
+            <th scope="row" th:text="${ui.direction(type.key)}"></th>
+            <td class="num" th:text="${type.value.total}"></td><td class="num" th:text="${type.value.succeeded}"></td><td class="num" th:text="${type.value.failed}"></td>
+            <td class="num" th:text="${ui.bytes(type.value.bytes)}" th:title="|${ui.exactBytes(type.value.bytes)} B|"></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <details class="card statistics-data">
+    <summary>查看趋势数据表（含精确字节数）</summary>
+    <p class="statistics-note">周期以北京时间的起始日标记；首尾周期只统计所选日期内创建的任务。</p>
+    <div class="table-wrap">
+      <table class="data-table">
+        <caption class="sr-only">任务与同步数据量趋势明细</caption>
+        <thead><tr><th scope="col">周期起始日（北京时间）</th><th scope="col">任务总量</th><th scope="col">成功数量</th><th scope="col">失败数量</th><th scope="col">同步数据量</th><th scope="col">精确字节数（B）</th></tr></thead>
+        <tbody>
+          <tr th:each="point : ${statistics.trend}" data-trend-row
+              th:attr="data-bucket=${point.bucket},data-total=${point.total},data-succeeded=${point.succeeded},data-failed=${point.failed},data-bytes=${ui.exactBytes(point.bytes)}">
+            <th scope="row" class="mono" th:text="${point.bucket}"></th>
+            <td class="num" th:text="${point.total}"></td><td class="num" th:text="${point.succeeded}"></td><td class="num" th:text="${point.failed}"></td>
+            <td class="num" th:text="${ui.bytes(point.bytes)}"></td><td class="mono num" th:text="${ui.exactBytes(point.bytes)}"></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+</body>
+</html>

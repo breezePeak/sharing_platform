@@ -12,8 +12,18 @@ const panel = {
     querySelector(selector) {
         if (selector === "[data-refresh-warning]") return warning;
         if (selector === "[data-probe-running]") return this.running;
-        return { replaceWith: value => { this.summary = value.text; this.running = value.running; } };
+        return {
+            isEqualNode: value => this.summary === value.text,
+            contains: value => value === link,
+            querySelectorAll: () => this.table ? [this.table] : [],
+            replaceWith: value => { this.summary = value.text; this.running = value.running; this.table = value.table; }
+        };
     }
+};
+let focusedHref;
+const link = {
+    getAttribute: () => "/tasks/example",
+    focus: () => { focusedHref = "/tasks/example"; }
 };
 let nextTimer = 0;
 let pending;
@@ -28,7 +38,9 @@ const browser = {
     window: { addEventListener: (name, callback) => { events[name] = callback; } },
     DOMParser: class {
         parseFromString(text) {
-            return { querySelector: () => ({ text, running: text === "running", matches() { return this.running; } }) };
+            const table = { scrollLeft: 0, dataset: { refreshScroll: "tasks" } };
+            return { querySelector: () => ({ text, table, running: text === "running",
+                matches() { return this.running; }, querySelectorAll: selector => selector === "a[href]" ? [link] : [table] }) };
         }
     },
     setTimeout: (callback, delay) => { queue.set(++nextTimer, { callback, delay }); return nextTimer; },
@@ -90,5 +102,17 @@ function tick() {
     assert.equal(queue.size, 0);
     events.visibilitychange();
     assert.equal(queue.size, 0);
-    process.stdout.write("Offline, recovery, exact bytes, visibility and probe completion passed.\n");
+
+    panel.dataset = { statusUrl: "/services/activity?taskPage=1&discoveryPage=0", refreshMs: "2000", statusSelector: "[data-live-activity]" };
+    panel.summary = "queued";
+    panel.table = { scrollLeft: 120, dataset: { refreshScroll: "tasks" } };
+    document.activeElement = link;
+    runInNewContext(source, browser);
+    refresh = tick();
+    pending.resolve({ ok: true, text: async () => "transferring" });
+    await refresh;
+    assert.equal(panel.summary, "transferring");
+    assert.equal(panel.table.scrollLeft, 120);
+    assert.equal(focusedHref, "/tasks/example");
+    process.stdout.write("Offline, recovery, exact bytes, visibility, probe completion and activity focus passed.\n");
 })().catch(error => { console.error(error); process.exitCode = 1; });

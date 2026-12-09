@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>拉取来源 · 应急数据共享平台</title>
   <link rel="icon" type="image/svg+xml" th:href="@{/favicon.svg}">
-  <link rel="stylesheet" th:href="@{/css/app.css}">
+  <link rel="stylesheet" th:href="@{/css/app.css(v=2)}">
   <script defer th:src="@{/js/console.js}"></script>
+  <script defer th:src="@{/js/route-directories.js(v=2)}"></script>
 </head>
 <body>
 <div class="app-shell">
@@ -58,8 +59,18 @@
               <select th:field="*{endpointId}" th:disabled="${sourceKey != null}" required>
                 <option value="">请选择读取连接</option>
                 <option th:each="ep : ${endpoints}" th:value="${ep.id}"
-                        th:text="|${ep.name} · ${ep.protocol} · 落地 ${ep.local_target_ref}|"></option>
+                        th:text="|${ep.name} · ${ep.protocol}|"></option>
               </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="localRoot">本地落地目录</label>
+              <div class="input-with-action">
+                <input th:field="*{localRoot}" class="mono" maxlength="1000" placeholder="例如：D:\接收数据" required>
+                <button type="button" class="btn btn-browse" aria-haspopup="dialog"
+                        data-local-picker="localRoot" data-local-writable="true">
+                  <svg th:replace="~{fragments :: folderIcon}"></svg><span>选择目录</span>
+                </button>
+              </div>
             </div>
             <div class="field">
               <label class="field-label" for="sourcePath">来源目录（相对连接读取根）</label>
@@ -67,12 +78,12 @@
               <span class="field-help">填 <code>/</code> 使用连接的整个读取根。</span>
             </div>
             <div class="field">
-              <label class="field-label" for="scanDepth">扫描深度</label>
+              <label class="field-label" for="scanDepth">扫描深度 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="扫描深度说明" title="基础校验匹配指定层级。哈希校验从当前目录扫到所选层级，深度 0 和 1 都查直属就绪清单，包含子目录会递归查找。"></span></label>
               <select th:field="*{scanDepth}">
-                <option value="-1">包含子目录（单文件）</option>
+                <option value="-1">包含子目录</option>
                 <option value="0">仅处理指定路径</option>
                 <option th:each="depth : ${#numbers.sequence(1, 8)}" th:value="${depth}"
-                        th:text="${depth == 1 ? '仅直接子项（第 1 层）' : '仅第 ' + depth + ' 层'}"></option>
+                        th:text="${depth == 1 ? '直接子项（第 1 层）' : '第 ' + depth + ' 层'}"></option>
               </select>
               <span class="field-help">要监听整个读取根及其子目录，目录填 <code>/</code> 并选择包含子目录。</span>
             </div>
@@ -90,20 +101,21 @@
               <input th:field="*{taskType}" class="mono" maxlength="100" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,99}" placeholder="PULL">
               <span class="field-help">用于中心回调中的 type，留空使用 PULL。</span>
             </div>
-            <div class="field">
-              <label class="field-label" for="accessBase">交付访问地址</label>
-              <input th:field="*{accessBase}" class="mono" maxlength="1000" placeholder="例如：https://files.example.com/delivery" required>
-              <span class="field-help">接收方访问落地目录的 HTTP、HTTPS 或 SMB 地址。</span>
+            <div class="field" th:with="accessBaseHelp='接收方访问落地目录的 HTTP、HTTPS 或 SMB 地址。'">
+              <label class="field-label" for="accessBase">交付访问地址 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="交付访问地址说明" aria-describedby="access-base-help" th:title="${accessBaseHelp}"></span></label>
+              <input th:field="*{accessBase}" class="mono" maxlength="1000" placeholder="例如：https://files.example.com/delivery"
+                     aria-describedby="access-base-help" required>
+              <span id="access-base-help" hidden th:text="${accessBaseHelp}"></span>
             </div>
-            <div class="field">
-              <label class="field-label" for="unitType">数据单元</label>
+            <div class="field" data-pull-basic th:hidden="*{validation == 'HASH'}">
+              <label class="field-label" for="unitType">数据单元 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="数据单元说明" title="单文件：每个匹配文件单独作为一个交付单元；目录包：把匹配目录及其内部文件、子目录作为一个整体交付。"></span></label>
               <select th:field="*{unitType}">
                 <option value="FILE">单文件</option>
                 <option value="PACKAGE_DIR">目录包</option>
               </select>
             </div>
-            <div class="field">
-              <label class="field-label" for="filePattern">文件名规则</label>
+            <div class="field" data-pull-basic th:hidden="*{validation == 'HASH'}">
+              <label class="field-label" for="filePattern">文件名规则 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="文件名规则说明" title="使用 glob 通配规则筛选名称，不是正则表达式。例如 * 匹配任意名称，*.bin 匹配以 .bin 结尾的文件或目录。"></span></label>
               <input th:field="*{filePattern}" class="mono" maxlength="255" placeholder="例如：*.bin" required>
             </div>
           </div>
@@ -113,34 +125,27 @@
           <summary>校验、稳定观察和 API 授权</summary>
           <div class="form-grid">
             <div class="field">
-              <label class="field-label" for="validation">校验等级</label>
-              <select th:field="*{validation}">
+              <label class="field-label" for="validation">校验等级 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="校验等级说明" title="基础校验直接检查业务文件。哈希校验由空 .ok 文件触发，读取对应清单并逐个核对文件 SHA-256。"></span></label>
+              <select th:field="*{validation}" data-pull-validation>
                 <option value="BASIC">基础校验</option>
                 <option value="HASH">哈希校验</option>
               </select>
             </div>
-            <div class="field">
-              <label class="field-label" for="manifestName">清单文件名（哈希校验必填）</label>
-              <input th:field="*{manifestName}" class="mono" maxlength="100" placeholder="例如：_manifest.json">
-            </div>
-            <div class="field">
-              <label class="field-label" for="readyName">就绪标记文件名</label>
-              <input th:field="*{readyName}" class="mono" maxlength="100" placeholder="例如：_READY">
-            </div>
-            <div class="field">
-              <label class="field-label" for="stableObservations">稳定观察次数</label>
+            <th:block th:replace="~{fragments :: pullManifestFields(*{validation})}"></th:block>
+            <div class="field" data-pull-basic th:hidden="*{validation == 'HASH'}">
+              <label class="field-label" for="stableObservations">稳定观察次数 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="稳定观察次数说明" title="没有就绪标记或清单时，要求连续多少次扫描看到相同的文件集合、大小和修改时间，才判定数据稳定。每次有效观察至少间隔下方设置的观察间隔。"></span></label>
               <input th:field="*{stableObservations}" type="number" min="1" required>
             </div>
             <div class="field">
-              <label class="field-label" for="observationSeconds">观察间隔（秒）</label>
+              <label class="field-label" for="observationSeconds">观察间隔（秒） <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="观察间隔说明" title="两次有效稳定观察之间至少等待的秒数。它也决定未就绪数据的再次检查节奏；定时扫描周期另行设置。"></span></label>
               <input th:field="*{observationSeconds}" type="number" min="1" required>
             </div>
-            <div class="field">
-              <label class="field-label" for="minimumObservationSeconds">最小观察时长（秒）</label>
+            <div class="field" data-pull-basic th:hidden="*{validation == 'HASH'}">
+              <label class="field-label" for="minimumObservationSeconds">最小观察时长（秒） <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="最小观察时长说明" title="没有上游就绪标记或清单时，从首次观察起至少等待的总时长；需同时满足稳定观察次数。留空默认 120 秒；填写 0 表示不额外等待，仅按稳定次数判断。"></span></label>
               <input th:field="*{minimumObservationSeconds}" type="number" min="0" placeholder="默认 120">
             </div>
             <div class="field">
-              <label class="field-label" for="callerIds">授权单次 API 拉取的调用方</label>
+              <label class="field-label" for="callerIds">授权单次 API 拉取的调用方 <span class="field-info" th:insert="~{fragments :: fieldInfoIcon}" tabindex="0" role="img" aria-label="API 调用方说明" title="勾选获准通过任务 API 引用此拉取来源并触发一次拉取的调用方。只影响单次 API 权限，不影响定时扫描或页面手动执行；留空表示不授权 API 调用方。"></span></label>
               <select th:field="*{callerIds}" multiple>
                 <option th:each="caller : ${callers}" th:value="${caller.key}" th:text="${caller.key}"
                         th:attr="data-endpoints=${ui.join(caller.value)}"></option>
@@ -155,6 +160,7 @@
           <button type="submit" class="btn btn-primary" th:disabled="${#lists.isEmpty(endpoints) || #maps.isEmpty(recipients)}">保存来源</button>
         </div>
       </form>
+      <dialog th:replace="~{fragments :: localDirectoryDialog}"></dialog>
     </main>
   </div>
 </div>

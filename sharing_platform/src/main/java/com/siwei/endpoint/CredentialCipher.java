@@ -1,7 +1,6 @@
 package com.siwei.endpoint;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -14,44 +13,35 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
 @Component
 public class CredentialCipher {
+    private static final Logger LOG = LoggerFactory.getLogger(CredentialCipher.class);
+    private static final String BUILT_IN_KEY_ID = "local";
+    private static final SecretKeySpec BUILT_IN_KEY = new SecretKeySpec(
+            Base64.getDecoder().decode("8o2i6qNYEb4gvelOy6wtpQ9TCIRM+Pa7QttyEU7jG8I="), "AES");
     private static final SecureRandom RANDOM = new SecureRandom();
-    private final String activeKey;
     private final Map<String, SecretKeySpec> keys = new HashMap<>();
     private final String legacyPassword;
 
-    @Autowired
     public CredentialCipher(Environment environment) {
-        String active = environment.getProperty("ENDPOINT_CREDENTIAL_ACTIVE_KEY", "");
-        String keyring = environment.getProperty("ENDPOINT_CREDENTIAL_KEYS", "");
-        boolean useLocalKey = active.isBlank() && keyring.isBlank()
-                && environment.acceptsProfiles(Profiles.of("(local | default) & !prod & !test"));
-        this.activeKey = useLocalKey ? "local" : active;
+        boolean useDatabasePassword = environment.acceptsProfiles(Profiles.of("(local | default) & !prod & !test"));
         this.legacyPassword = environment.getProperty("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD",
-                useLocalKey ? environment.getProperty("spring.datasource.password", "") : "");
-        if (useLocalKey) {
-            Path home = Path.of(environment.getRequiredProperty("user.home"));
-            keys.put(activeKey, LocalCredentialKey.load(home, RANDOM));
-        } else loadKeyring(keyring);
-    }
-
-    public CredentialCipher(String activeKey, String keyring, String legacyPassword) {
-        this.activeKey = activeKey;
-        this.legacyPassword = legacyPassword;
-        loadKeyring(keyring);
+                useDatabasePassword ? environment.getProperty("spring.datasource.password", "") : "");
+        keys.put(BUILT_IN_KEY_ID, BUILT_IN_KEY);
+        loadKeyring(environment.getProperty("ENDPOINT_CREDENTIAL_KEYS", ""));
     }
 
     private void loadKeyring(String keyring) {
-        if (activeKey.isBlank() || keyring.isBlank())
-            throw new IllegalStateException("必须配置 ENDPOINT_CREDENTIAL_ACTIVE_KEY 和 ENDPOINT_CREDENTIAL_KEYS");
+        if (keyring.isBlank()) return;
         try {
             for (String item : keyring.split(",", -1)) {
+                if (item.trim().startsWith(BUILT_IN_KEY_ID + "=")) continue;
                 String[] pair = item.trim().split("=", 2);
                 if (pair.length != 2 || !pair[0].matches("[A-Za-z0-9_-]{1,40}") || keys.containsKey(pair[0]))
                     throw new IllegalArgumentException();
@@ -64,15 +54,14 @@ public class CredentialCipher {
         } catch (IllegalArgumentException e) {
             throw new IllegalStateException("ENDPOINT_CREDENTIAL_KEYS 格式无效，须为不重复的 ID 和 Base64 编码的 32 字节密钥");
         }
-        if (!keys.containsKey(activeKey)) throw new IllegalStateException("凭据密钥列表缺少当前密钥");
     }
 
     public String encrypt(String value, String revisionId) {
         byte[] nonce = new byte[12];
         RANDOM.nextBytes(nonce);
-        String prefix = "v1:" + activeKey + ":";
+        String prefix = "v1:" + BUILT_IN_KEY_ID + ":";
         try {
-            Cipher cipher = cipher(Cipher.ENCRYPT_MODE, keys.get(activeKey), nonce, prefix + revisionId);
+            Cipher cipher = cipher(Cipher.ENCRYPT_MODE, BUILT_IN_KEY, nonce, prefix + revisionId);
             return prefix + Base64.getEncoder().encodeToString(nonce) + ":"
                     + Base64.getEncoder().encodeToString(cipher.doFinal(value.getBytes(StandardCharsets.UTF_8)));
         } catch (GeneralSecurityException e) { throw new IllegalStateException("凭据加密失败"); }
@@ -100,8 +89,15 @@ public class CredentialCipher {
     }
 
     String rewrap(EndpointRevision revision) {
-        String password = decrypt(revision);
-        return revision.secret.startsWith("v1:" + activeKey + ":") ? revision.secret : encrypt(password, revision.id);
+        boolean usesBuiltInKey = revision.secret.startsWith("v1:" + BUILT_IN_KEY_ID + ":");
+        String password;
+        try { password = decrypt(revision); }
+        catch (IllegalStateException e) {
+            if (usesBuiltInKey) throw e;
+            LOG.warn("{}。已保留旧密文，请提供原密钥迁移或重新录入当前连接的登录密码。", e.getMessage());
+            return revision.secret;
+        }
+        return usesBuiltInKey ? revision.secret : encrypt(password, revision.id);
     }
 
     private static IllegalStateException failure(EndpointRevision revision, String reason) {

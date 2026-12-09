@@ -38,7 +38,7 @@ namespace PushTest
             log.Report("本机监听 doComplete " + completion);
         }
 
-        internal async Task Listen(Func<string, XElement, int> acknowledge, CancellationToken cancelled)
+        internal async Task Listen(Func<string, XElement, int> acknowledge, CancellationToken cancelled, Func<bool> finished = null)
         {
             using (cancelled.Register(Dispose))
                 while (!cancelled.IsCancellationRequested)
@@ -48,6 +48,7 @@ namespace PushTest
                     catch (HttpListenerException) { return; }
                     catch (ObjectDisposedException) { return; }
                     await Reply(context, acknowledge, cancelled).ConfigureAwait(false);
+                    if (finished != null && finished()) return;
                 }
         }
 

@@ -30,7 +30,7 @@ namespace PushTest
 
             if (tasks.Count == 0)
             {
-                log.Report("未收到带文件清单的拉取预检。请核对中心回调地址、监听规则和文件就绪条件。");
+                log.Report("未收到拉取回调。请核对中心回调地址、监听规则和文件就绪条件。");
                 return;
             }
             log.Report(string.Format("监听结束。拉取成功 {0} 个，拒绝或失败 {1} 个，等待完成回调 {2} 个。",
@@ -47,7 +47,7 @@ namespace PushTest
             PullTask task;
             tasks.TryGetValue(id, out task);
             if (task != null && type != task.Type) return 404;
-            return stage == "PRECHECK" ? Precheck(body, id, type, task) : Complete(body, id, task);
+            return stage == "PRECHECK" ? Precheck(body, id, type, task) : Complete(body, id, type, task);
         }
 
         private int Precheck(XElement body, string id, string type, PullTask existing)
@@ -68,8 +68,11 @@ namespace PushTest
             }
 
             string fingerprint = Fingerprint(body);
-            if (existing != null) return existing.Precheck == fingerprint ? 204 : 409;
-            tasks.Add(id, new PullTask { Type = type, Precheck = fingerprint, Status = result == "1" ? "REJECTED" : null });
+            if (existing != null && existing.Precheck != null) return existing.Precheck == fingerprint ? 204 : 409;
+            if (existing != null && result == "1") return 409;
+            if (existing == null) tasks.Add(id, existing = new PullTask { Type = type });
+            existing.Precheck = fingerprint;
+            if (result == "1") existing.Status = "REJECTED";
             log.Report(string.Format("收到回调 doAsk | 拉取 {0} | 类型 {1} | {2} 个文件", id, type, files.Length));
             foreach (var file in files.Take(100))
             {
@@ -79,13 +82,13 @@ namespace PushTest
             }
             if (files.Length > 100) log.Report("另有 " + (files.Length - 100) + " 个文件。完整清单已签收。");
             string reason = CallbackReceiver.Field(body, "rejectrason");
-            log.Report(result == "0" ? "已签收清单，等待平台下载并回调。" : "平台预检拒绝 " + reason);
+            log.Report(result == "0" ? "已签收文件清单。" : "平台预检失败 " + reason);
             return 204;
         }
 
-        private int Complete(XElement body, string id, PullTask task)
+        private int Complete(XElement body, string id, string type, PullTask task)
         {
-            if (task == null || task.Status == "REJECTED") return 404;
+            if (task != null && task.Status == "REJECTED") return 404;
             string result = CallbackReceiver.Field(body, "status");
             var list = body.Element("ProductList");
             if (list == null || !new[] { "0", "1", "2", "3" }.Contains(result)) return 400;
@@ -93,7 +96,8 @@ namespace PushTest
             if (result == "0" && (products.Length == 0 || products.Any(p => CallbackReceiver.Field(p, "productPath").Length == 0)))
                 return 400;
             string fingerprint = Fingerprint(body);
-            if (task.Completion != null) return task.Completion == fingerprint ? 204 : 409;
+            if (task != null && task.Completion != null) return task.Completion == fingerprint ? 204 : 409;
+            if (task == null) tasks.Add(id, task = new PullTask { Type = type });
             task.Completion = fingerprint;
             task.Status = result;
             log.Report("收到回调 doComplete | 拉取 " + id + " | " + (result == "0" ? "平台报告落地成功" : "状态 " + result));

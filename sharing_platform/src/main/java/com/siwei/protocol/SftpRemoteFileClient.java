@@ -4,10 +4,12 @@ import java.io.*;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import com.siwei.endpoint.EndpointRevision;
 import org.apache.sshd.client.SshClient;
 import org.apache.sshd.client.config.hosts.HostConfigEntryResolver;
 import org.apache.sshd.client.session.ClientSession;
+import org.apache.sshd.client.session.ClientSession.ClientSessionEvent;
 import org.apache.sshd.common.config.keys.KeyUtils;
 import org.apache.sshd.common.keyprovider.KeyIdentityProvider;
 import org.apache.sshd.core.CoreModuleProperties;
@@ -27,6 +29,27 @@ final class SftpRemoteFileClient extends ScopedRemoteClient {
         CoreModuleProperties.AUTH_TIMEOUT.set(ssh, Duration.ofSeconds(config.timeoutSeconds));
         org.apache.sshd.sftp.SftpModuleProperties.SFTP_CHANNEL_OPEN_TIMEOUT.set(ssh, Duration.ofSeconds(config.timeoutSeconds));
         org.apache.sshd.sftp.client.impl.AbstractSftpClient.SFTP_CLIENT_CMD_TIMEOUT.set(ssh, Duration.ofSeconds(config.timeoutSeconds));
+    }
+
+    static String readHostFingerprint(String host, int port) throws IOException {
+        EndpointRevision config = new EndpointRevision();
+        config.timeoutSeconds = 5;
+        var fingerprint = new AtomicReference<String>();
+        try (var client = new SftpRemoteFileClient(config)) {
+            client.ssh.setServerKeyVerifier((session, address, publicKey) -> {
+                fingerprint.set(KeyUtils.getFingerPrint(publicKey));
+                // End the exchange after capturing the key, before SSH user authentication.
+                return false;
+            });
+            client.ssh.start();
+            client.session = client.ssh.connect("host-key-probe", host, port).verify(5000).getSession();
+            client.session.waitFor(EnumSet.of(ClientSessionEvent.CLOSED), 5000);
+        } catch (IOException failure) {
+            if (fingerprint.get() == null) throw failure;
+        }
+        String result = fingerprint.get();
+        if (result == null) throw new IOException("SFTP_HOST_KEY_UNAVAILABLE");
+        return result;
     }
 
     void connect(EndpointRevision config, String password) throws IOException {

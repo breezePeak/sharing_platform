@@ -20,19 +20,18 @@ public class PullListenerService {
     private final PullStore db;
     private final EndpointRepository endpoints;
     private final EndpointRevisionRepository revisions;
-    private final EndpointSettings roots;
     private final PullSettings pulls;
-    private final TransferSettings transfers;
+    private final TransferCallers registry;
     private final PushCallbackService callbacks;
     private final ObjectMapper json;
     private final Clock clock;
     private final boolean engineEnabled;
 
     public PullListenerService(PullStore db, EndpointRepository endpoints, EndpointRevisionRepository revisions,
-            EndpointSettings roots, PullSettings pulls, TransferSettings transfers, PushCallbackService callbacks, ObjectMapper json, Clock clock,
+            PullSettings pulls, TransferCallers registry, PushCallbackService callbacks, ObjectMapper json, Clock clock,
             @org.springframework.beans.factory.annotation.Value("${platform.pulls.enabled:true}") boolean engineEnabled) {
-        this.db = db; this.endpoints = endpoints; this.revisions = revisions; this.roots = roots;
-        this.pulls = pulls; this.transfers = transfers; this.callbacks = callbacks; this.json = json; this.clock = clock;
+        this.db = db; this.endpoints = endpoints; this.revisions = revisions;
+        this.pulls = pulls; this.registry = registry; this.callbacks = callbacks; this.json = json; this.clock = clock;
         this.engineEnabled = engineEnabled;
     }
 
@@ -65,14 +64,14 @@ public class PullListenerService {
     }
 
     public List<Map<String, Object>> sourceEndpoints() {
-        return db.rows("SELECT e.id,r.name,r.protocol,r.read_root,r.local_target_ref FROM endpoint e "
+        return db.rows("SELECT e.id,r.name,r.protocol,r.read_root FROM endpoint e "
                 + "JOIN endpoint_revision r ON r.endpoint_id=e.id AND r.revision=e.revision "
-                + "WHERE r.read_root IS NOT NULL AND r.local_target_ref IS NOT NULL ORDER BY r.name,e.id");
+                + "WHERE r.read_root IS NOT NULL ORDER BY r.name,e.id");
     }
 
     public Map<String, Set<String>> sourceRecipients() {
         Map<String, Set<String>> callers = new TreeMap<>();
-        transfers.getCallers().forEach((id, caller) -> {
+        registry.all().forEach((id, caller) -> {
             if (PullSchedulerCallbacks.configured(caller)) callers.put(id, caller.getEndpointIds());
         });
         return callers;
@@ -80,7 +79,7 @@ public class PullListenerService {
 
     public Map<String, Set<String>> sourceCallers() {
         Map<String, Set<String>> callers = new TreeMap<>();
-        transfers.getCallers().forEach((id, caller) -> callers.put(id, caller.getEndpointIds()));
+        registry.all().forEach((id, caller) -> callers.put(id, caller.getEndpointIds()));
         return callers;
     }
 
@@ -103,13 +102,10 @@ public class PullListenerService {
             if (number(previous, "edit_version") != editVersion)
                 throw TaskService.error(HttpStatus.CONFLICT, "STALE_SOURCE");
         }
-        source.setTargetRef(revision.localTargetRef);
         var callers = sourceCallers();
         if (source.getRecipientId() == null || !sourceRecipients().getOrDefault(source.getRecipientId(), Set.of()).contains(endpoint.id)
                 || source.getCallerIds().stream().anyMatch(caller -> !callers.getOrDefault(caller, Set.of()).contains(endpoint.id)))
             throw TaskService.error(HttpStatus.BAD_REQUEST, "SOURCE_CALLER_NOT_ALLOWED");
-        if ("HASH".equals(source.getValidation()) && source.getManifestName() == null)
-            throw TaskService.error(HttpStatus.BAD_REQUEST, "SOURCE_MANIFEST_REQUIRED");
         if (source.getMinimumObservationSeconds() == null) source.setMinimumObservationSeconds(120);
         ObjectNode config = snapshot(id, source, source.getSourcePath(), revision);
         rejectConflictingSources(id, source.getSourcePath(), revision, config);
@@ -134,7 +130,10 @@ public class PullListenerService {
             if (!PullSettings.within(path, source.getSourcePath()))
                 throw TaskService.error(HttpStatus.CONFLICT, "SOURCE_SCOPE_IN_USE");
             var config = snapshot(id, source, path, endpoint);
-            if (config.equals(parse(row.get("config")))) continue;
+            var previous = parse(row.get("config"));
+            if (!config.path("localRoot").equals(previous.path("localRoot")))
+                throw TaskService.error(HttpStatus.CONFLICT, "EDIT_RULE_LOCAL_DIRECTORY");
+            if (config.equals(previous)) continue;
             int revision = number(row, "revision") + 1;
             insertRevision(listener, revision, endpoint.endpointId, id, path, config);
             db.update("UPDATE pull_listener SET revision=?,edit_version=edit_version+1,next_run_at=? WHERE id=?", revision, now, listener);
@@ -165,8 +164,6 @@ public class PullListenerService {
                 + "AND r.revision=e.revision ORDER BY r.name,e.id");
     }
 
-    public Map<String, String> routeLocalRoots() { return new TreeMap<>(roots.getLocalRoots()); }
-
     @Transactional(readOnly = true)
     public List<Map<String, Object>> pullRoutes() {
         var result = db.rows("SELECT l.id,l.name,l.enabled,l.period_seconds,l.edit_version,r.source_id,r.source_path,r.config,"
@@ -190,7 +187,7 @@ public class PullListenerService {
             row.put("endpoint_name", endpoint == null ? source.getEndpointId() : endpoint.name);
             row.put("protocol", endpoint == null ? "" : endpoint.protocol.name());
             row.put("directory", absoluteDirectory(source.getSourcePath(), endpoint == null ? null : endpoint.readRoot));
-            row.put("local", source.getTargetRef() == null ? null : roots.getLocalRoots().getOrDefault(source.getTargetRef(), source.getTargetRef()));
+            row.put("local", source.getLocalRoot());
             row.put("task_type", Objects.requireNonNullElse(source.getTaskType(), PullSettings.DEFAULT_TASK_TYPE));
             row.put("edit_version", sourceEditVersion(entry.getKey()));
             row.put("enabled", false); row.put("period_seconds", null);
@@ -206,10 +203,6 @@ public class PullListenerService {
             var config = parse(row.get("config"));
             PullSettings.Source definition = routeDefinition(config);
             definition.setSourcePath(PullSettings.resolveScope(config.path("remoteRoot").asText(), (String) row.get("source_path")));
-            if (!config.path("routeManaged").asBoolean()) {
-                var previous = source((String) row.get("source_id"));
-                if (previous != null) definition.setCallerIds(previous.getCallerIds());
-            }
             row.put("definition", definition);
             return row;
         }
@@ -264,23 +257,19 @@ public class PullListenerService {
                 throw TaskService.error(HttpStatus.CONFLICT, "STALE_SOURCE");
         }
         if (enabled) callbacks.centerPair();
-        if (source.getCallerIds().stream().anyMatch(caller -> !sourceCallers().getOrDefault(caller, Set.of()).contains(endpoint.id)))
-            throw TaskService.error(HttpStatus.BAD_REQUEST, "SOURCE_CALLER_NOT_ALLOWED");
         String directory = ControlledPaths.remoteRoot(source.getSourcePath());
         String root = current.readRoot == null ? directory : current.readRoot;
         if (directory == null || !ControlledPaths.within(root, directory))
             throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
         String path = root.equals(directory) ? "/" : directory.substring(root.equals("/") ? 1 : root.length() + 1);
-        if ("HASH".equals(source.getValidation()) && source.getManifestName() == null)
-            throw TaskService.error(HttpStatus.BAD_REQUEST, "SOURCE_MANIFEST_REQUIRED");
         source = routeDefinition(json.valueToTree(source));
         if (source.getMinimumObservationSeconds() == null) source.setMinimumObservationSeconds(120);
         source.setSourcePath(path);
         source.setRecipientId(callbacks.centerCaller());
         String listener = id == null ? UUID.randomUUID().toString() : id;
         String sourceId = previous != null ? (String) previous.get("source_id") : legacySource == null ? listener : legacySource;
-        var config = PullSettings.configuredSnapshot(json, sourceId, source, path, current.forPullRoute(root), roots, transfers, true);
-        config.put("routeManaged", true).set("callerIds", json.valueToTree(source.getCallerIds()));
+        var config = PullSettings.configuredSnapshot(json, sourceId, source, path, current.forPullRoute(root), null, true);
+        config.put("routeManaged", true).putArray("callerIds");
         rejectConflictingListeners(listener, endpoint.id, path, config);
         Timestamp now = Timestamp.from(clock.instant());
         if (previous == null) {
@@ -341,7 +330,7 @@ public class PullListenerService {
             row.put("scanDepth", s.getScanDepth());
             row.put("filePattern", s.getFilePattern());
             row.put("validation", s.getValidation());
-            row.put("targetRef", s.getTargetRef());
+            row.put("localRoot", s.getLocalRoot());
             row.put("recipientId", s.getRecipientId());
             row.put("manifestName", s.getManifestName());
             row.put("readyName", s.getReadyName());
@@ -356,7 +345,7 @@ public class PullListenerService {
     public Map<String, Object> form(String id) {
         var listener = require(CURRENT + " WHERE l.id=?", id);
         JsonNode config = parse(listener.get("config"));
-        for (String field : List.of("unitType", "filePattern", "scanDepth", "manifestName", "readyName", "validation", "targetRef",
+        for (String field : List.of("unitType", "filePattern", "scanDepth", "manifestName", "readyName", "validation", "localRoot",
                 "recipientId", "stableObservations", "minimumObservationSeconds"))
             listener.put(field, config.path(field).asText(null));
         return listener;
@@ -372,12 +361,34 @@ public class PullListenerService {
 
     @Transactional(readOnly = true)
     public List<Map<String, Object>> recentDiscoveries() {
-        return db.rows("SELECT s.id,s.listener_id,s.discovered_file_count,"
-                + "(SELECT t.id FROM pull_listener_run_task a JOIN transfer_task t ON t.id=a.task_id "
-                + "WHERE a.run_id=s.id ORDER BY t.created_at DESC,t.id DESC LIMIT 1) AS task_id "
-                + "FROM pull_listener_run s "
+        var runs = db.rows("SELECT r.id,r.listener_id,r.discovered_file_count,"
+                + "coalesce(cast(links.tasks AS text),'[]') AS tasks FROM "
+                + "(SELECT id,listener_id,discovered_file_count,ended_at FROM pull_listener_run "
                 + "WHERE discovered_file_count>0 AND ended_at>=now()-interval '10 minutes' "
-                + "ORDER BY ended_at DESC,id DESC LIMIT 100");
+                + "ORDER BY ended_at DESC,id DESC LIMIT 100) r "
+                + "LEFT JOIN LATERAL (SELECT json_agg(m ORDER BY m.task_id) AS tasks FROM "
+                + "(SELECT t.owner_task_id AS task_id,count(*) AS file_count FROM pull_listener_discovery d "
+                + "JOIN pull_transfer t ON t.id=d.transfer_id WHERE d.run_id=r.id GROUP BY t.owner_task_id) m) links ON true "
+                + "ORDER BY r.ended_at DESC,r.id DESC");
+        runs.forEach(run -> run.put("tasks", parse(run.get("tasks"))));
+        return runs;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> discoveryRun(String listener, String run) {
+        return require("SELECT r.id,r.started_at,r.discovered_file_count,"
+                + "(SELECT CASE WHEN count(*)=r.discovered_file_count AND count(DISTINCT t.owner_task_id)=1 "
+                + "THEN min(t.owner_task_id) END FROM pull_listener_discovery d "
+                + "JOIN pull_transfer t ON t.id=d.transfer_id WHERE d.run_id=r.id) AS task_id "
+                + "FROM pull_listener_run r WHERE r.listener_id=? AND r.id=?", listener, run);
+    }
+
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> discoveredFiles(String run, int limit, long offset) {
+        return db.rows("SELECT c.source_path,d.relative_path,d.missing,t.owner_task_id AS task_id "
+                + "FROM pull_listener_discovery d JOIN pull_candidate c ON c.candidate_key=d.candidate_key "
+                + "LEFT JOIN pull_transfer t ON t.id=d.transfer_id WHERE d.run_id=? "
+                + "ORDER BY c.source_path,d.relative_path,d.candidate_key,d.file_ordinal LIMIT ? OFFSET ?", run, limit, offset);
     }
 
     @Transactional(readOnly = true)
@@ -469,40 +480,34 @@ public class PullListenerService {
         active(listener);
         if (!endpoint.endpointId.equals(listener.get("endpoint_id")))
             throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_ENDPOINT_MISMATCH");
-        String source = (String) listener.get("source_id");
-        var stored = parse(listener.get("config"));
-        PullSettings.Source available = stored.path("routeManaged").asBoolean() ? routeDefinition(stored) : source(source);
+        if (parse(listener.get("config")).path("routeManaged").asBoolean())
+            throw TaskService.error(HttpStatus.FORBIDDEN, "SOURCE_FORBIDDEN");
+        PullSettings.Source available = source((String) listener.get("source_id"));
         if (available == null || !available.getCallerIds().contains(caller))
             throw TaskService.error(HttpStatus.FORBIDDEN, "SOURCE_FORBIDDEN");
         ObjectNode config = checkedSnapshot(listener, endpoint);
         String base = (String) listener.get("source_path");
         String path = request.has("sourcePath") ? TaskService.required(request, "sourcePath", 1000) : base;
-        if ((request.has("sourceId") && !source.equals(TaskService.required(request, "sourceId", 100)))
-                || (request.has("targetPath") && !config.path("targetRef").asText().equals(TaskService.required(request, "targetPath", 100)))
-                || !PullSettings.within(path, base)) throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
+        if (!PullSettings.within(path, base)) throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
         try {
             if (PullSettings.resolveScope(config.path("remoteRoot").asText(), path).length() > 1000) throw new IllegalArgumentException();
         }
         catch (IllegalArgumentException error) { throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH"); }
         int depth = config.path("scanDepth").asInt();
         if (!base.equals(path) && depth != PullSettings.RECURSIVE_SCAN) {
-            depth -= PullSettings.pathDepth(path) - PullSettings.pathDepth(base);
-            String name = path.substring(path.lastIndexOf('/') + 1);
-            if (depth < 0 || (depth == 0 && !PullProcessor.selected(name, config)))
-                throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
+            int difference = PullSettings.pathDepth(path) - PullSettings.pathDepth(base);
+            if (PullManifest.active(config)) {
+                depth = Math.max(1, depth) - difference;
+                if (depth < 1) throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
+            } else {
+                depth -= difference;
+                String name = path.substring(path.lastIndexOf('/') + 1);
+                if (depth < 0 || (depth == 0 && !PullProcessor.selected(name, config)))
+                    throw TaskService.error(HttpStatus.BAD_REQUEST, "LISTENER_SCOPE_MISMATCH");
+            }
             config.put("scanDepth", depth);
         }
         return config.put("requestPath", path).put("listenerRevision", number(listener, "revision"));
-    }
-
-    ObjectNode resolveSourceApi(ObjectNode request, String caller, EndpointRevision endpoint) {
-        String id = TaskService.required(request, "sourceId", 100);
-        var source = source(id);
-        if (source == null || !source.getCallerIds().contains(caller))
-            throw TaskService.error(HttpStatus.FORBIDDEN, "SOURCE_FORBIDDEN");
-        if (!TaskService.required(request, "targetPath", 100).equals(source.getTargetRef()))
-            throw TaskService.error(HttpStatus.BAD_REQUEST, "INVALID_PULL_CONFIG");
-        return PullSettings.configuredSnapshot(json, id, source, TaskService.required(request, "sourcePath", 1000), endpoint, roots, transfers);
     }
 
     ObjectNode checkedSnapshot(Map<String, Object> listener, EndpointRevision endpoint) {
@@ -510,25 +515,26 @@ public class PullListenerService {
         callbacks.centerPair();
         String path = (String) listener.get("source_path");
         String id = (String) listener.get("source_id");
-        ObjectNode stored = (ObjectNode) parse(listener.get("config"));
+        ObjectNode stored = ((ObjectNode) parse(listener.get("config"))).deepCopy();
+        stored.remove(List.of("targetRef", "targetSubdirectory"));
         if (stored.path("routeManaged").asBoolean()) {
             String root = stored.path("remoteRoot").asText();
             if (endpoint.readRoot != null && !ControlledPaths.within(endpoint.readRoot, root))
                 throw TaskService.error(HttpStatus.CONFLICT, "LISTENER_SCOPE_REVIEW_REQUIRED");
             var definition = routeDefinition(stored);
-            var config = PullSettings.configuredSnapshot(json, id, definition, path, endpoint.forPullRoute(root), roots, transfers, true);
+            var config = PullSettings.configuredSnapshot(json, id, definition, path, endpoint.forPullRoute(root), null, true);
             config.put("routeManaged", true).set("callerIds", stored.path("callerIds"));
             if (!config.equals(stored)) throw TaskService.error(HttpStatus.CONFLICT, "LISTENER_SCOPE_REVIEW_REQUIRED");
             config.put("recipientId", callbacks.centerCaller());
             rejectConflictingListeners((String) listener.get("id"), endpoint.endpointId, path, config);
-            return config;
+            return PullSettings.forScanning(config);
         }
         ObjectNode config = snapshot(id, source(id), path, endpoint);
         if (!config.equals(stored))
             throw TaskService.error(HttpStatus.CONFLICT, "LISTENER_SCOPE_REVIEW_REQUIRED");
         rejectConflictingSources(id, path, endpoint, config);
         rejectConflictingListeners((String) listener.get("id"), endpoint.endpointId, path, config);
-        return config;
+        return PullSettings.forScanning(config);
     }
 
     void rejectConflictingListeners(String id, String endpoint, String path, JsonNode config) {
@@ -545,7 +551,7 @@ public class PullListenerService {
         for (var entry : sources().entrySet()) {
             var other = entry.getValue();
             if (entry.getKey().equals(source) || !endpoint.endpointId.equals(other.getEndpointId())
-                    || !Objects.equals(config.path("targetRef").asText(), other.getTargetRef())
+                    || !Objects.equals(config.path("localRoot").asText(), other.getLocalRoot())
                     || !Objects.equals(config.path("recipientId").asText(), other.getRecipientId())
                     || !Objects.equals(config.path("validation").asText(), other.getValidation())
                     || other.getSourcePath() == null || !overlap(path, other.getSourcePath())) continue;
@@ -557,10 +563,11 @@ public class PullListenerService {
         String a = PullSettings.resolveScope(config.path("remoteRoot").asText(), path);
         String b = PullSettings.resolveScope(other.path("remoteRoot").asText(), otherPath);
         if (!overlap(a, b) || !PullProcessor.deliveryScope(config).equals(PullProcessor.deliveryScope(other))) return;
-        boolean sameRule = PullProcessor.versionRule(config).equals(PullProcessor.versionRule(other));
+        boolean hash = "HASH".equals(config.path("validation").asText());
+        boolean sameUnitType = config.path("unitType").equals(other.path("unitType"));
         boolean sameUnitDepth = PullSettings.pathDepth(a) + config.path("scanDepth").asInt()
                 == PullSettings.pathDepth(b) + other.path("scanDepth").asInt();
-        if (!sameRule || (config.path("unitType").asText().equals("PACKAGE_DIR") && !sameUnitDepth))
+        if (!hash && (!sameUnitType || (config.path("unitType").asText().equals("PACKAGE_DIR") && !sameUnitDepth)))
             throw TaskService.error(HttpStatus.CONFLICT, "OVERLAPPING_VERSION_RULES");
     }
 
@@ -569,7 +576,7 @@ public class PullListenerService {
     }
 
     private ObjectNode snapshot(String id, PullSettings.Source source, String path, EndpointRevision endpoint) {
-        ObjectNode config = PullSettings.configuredSnapshot(json, id, source, path, endpoint, roots, transfers);
+        ObjectNode config = PullSettings.configuredSnapshot(json, id, source, path, endpoint, source.getRecipientId() == null ? null : registry.all().get(source.getRecipientId()));
         if (!config.hasNonNull("minimumObservationSeconds")) config.put("minimumObservationSeconds", 120);
         return config;
     }

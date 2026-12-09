@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.*;
 import javax.validation.Validator;
 import com.siwei.protocol.ControlledPaths;
+import com.siwei.protocol.RemoteFileClientFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -15,15 +16,15 @@ public class EndpointService {
     private final EndpointRepository endpoints;
     private final EndpointRevisionRepository revisions;
     private final EndpointOperationRepository operations;
-    private final EndpointSettings settings;
     private final CredentialCipher cipher;
     private final Validator validator;
+    private final RemoteFileClientFactory clients;
 
     public EndpointService(EndpointRepository endpoints, EndpointRevisionRepository revisions,
-                           EndpointOperationRepository operations, EndpointSettings settings,
-                           CredentialCipher cipher, Validator validator) {
+                           EndpointOperationRepository operations,
+                           CredentialCipher cipher, Validator validator, RemoteFileClientFactory clients) {
         this.endpoints = endpoints; this.revisions = revisions; this.operations = operations;
-        this.settings = settings; this.cipher = cipher; this.validator = validator;
+        this.cipher = cipher; this.validator = validator; this.clients = clients;
     }
 
     @Transactional(readOnly = true)
@@ -44,6 +45,37 @@ public class EndpointService {
         return revisions.findByEndpointIdAndRevision(id, endpoint.revision).orElseThrow();
     }
 
+    public Map<String, Object> routeDirectories(String endpointId, String requestedPath, boolean push) throws IOException {
+        Endpoint endpoint = endpoints.findById(endpointId).filter(value -> value.enabled)
+                .orElseThrow(IllegalArgumentException::new);
+        EndpointRevision revision = revisions.findByEndpointIdAndRevision(endpointId, endpoint.revision).orElseThrow();
+        String configuredRoot = push ? revision.writeRoot : revision.readRoot;
+        String root = configuredRoot == null ? "/" : configuredRoot;
+        String requested = ControlledPaths.remoteRoot(requestedPath);
+        String path = requested == null ? root : requested;
+        if (!ControlledPaths.within(root, path)) throw new IllegalArgumentException();
+
+        List<String> directories = new ArrayList<>();
+        try (var remote = clients.connect(revision.forPullRoute(root))) {
+            if (!"/".equals(path) && !remote.lstat(path).directory) throw new IOException("NOT_A_DIRECTORY");
+            for (var entry : remote.list(path)) {
+                if (!entry.directory || entry.link || entry.name.contains("/")) continue;
+                try {
+                    String child = ControlledPaths.resolve(path, entry.name);
+                    if (child.length() <= 1000) directories.add(entry.name);
+                } catch (IllegalArgumentException ignored) {
+                    // Some FTP servers return dot entries in directory listings.
+                }
+            }
+        }
+        Collections.sort(directories);
+        Map<String, Object> listing = new LinkedHashMap<>();
+        listing.put("path", path);
+        listing.put("parent", path.equals(root) ? null : path.substring(0, Math.max(1, path.lastIndexOf('/'))));
+        listing.put("directories", directories);
+        return listing;
+    }
+
     @Transactional(readOnly = true)
     public EndpointForm form(String id) {
         EndpointRevision r = current(id);
@@ -59,22 +91,21 @@ public class EndpointService {
     public String saveConnection(String id, EndpointForm f) {
         if (id != null) {
             var current = form(id);
-            f.readRoot = current.readRoot; f.readTestFile = current.readTestFile; f.localTargetRef = current.localTargetRef;
-            f.writeRoot = current.writeRoot; f.probeDirectory = current.probeDirectory; f.localSourceRef = current.localSourceRef;
+            f.readRoot = current.readRoot; f.readTestFile = current.readTestFile;
+            f.writeRoot = current.writeRoot; f.probeDirectory = current.probeDirectory;
         }
         return save(id, f, false, "SAVE_CONNECTION");
     }
 
     @Transactional
-    public void savePullDirectories(String id, long revision, String remoteRoot, String localRoot, String probePath) {
+    public void savePullDirectories(String id, long revision, String remoteRoot, String probePath) {
         EndpointForm f = form(id);
         f.revision = revision;
         String remote = ControlledPaths.remoteRoot(remoteRoot);
-        String probe = blank(probePath), local = blank(localRoot);
-        if (remote == null || local == null) throw new IllegalArgumentException("请选择远端读取根和本地落地目录");
+        String probe = blank(probePath);
+        if (remote == null) throw new IllegalArgumentException("请填写远端读取根");
         if (probe != null) ControlledPaths.resolve(remote, probe);
-        validateLocalRoot(local);
-        f.readRoot = remote; f.readTestFile = probe; f.localTargetRef = local;
+        f.readRoot = remote; f.readTestFile = probe;
         save(id, f, false, "SAVE_PULL_DIRECTORIES");
     }
 
@@ -103,8 +134,6 @@ public class EndpointService {
             if (read == null && write == null) throw new IllegalArgumentException("至少配置一个远端读写根目录");
             if (blank(f.readTestFile) != null) ControlledPaths.resolve(read, f.readTestFile);
             if (blank(f.probeDirectory) != null) ControlledPaths.resolve(write, f.probeDirectory);
-            validateLocalRoot(f.localSourceRef);
-            validateLocalRoot(f.localTargetRef);
         }
         if (e.id == null) e.id = UUID.randomUUID().toString();
         e.revision++; e.enabled = f.enabled;
@@ -116,7 +145,6 @@ public class EndpointService {
         r.fingerprint = blank(f.fingerprint);
         r.readRoot = ControlledPaths.remoteRoot(f.readRoot); r.writeRoot = ControlledPaths.remoteRoot(f.writeRoot);
         r.readTestFile = blank(f.readTestFile); r.probeDirectory = blank(f.probeDirectory);
-        r.localSourceRef = blank(f.localSourceRef); r.localTargetRef = blank(f.localTargetRef);
         r.timeoutSeconds = f.timeoutSeconds; r.concurrency = f.concurrency;
         r.passive = f.passive; r.isolatedFtpRoot = f.isolatedFtpRoot; r.createdAt = Instant.now();
         String password = f.password == null ? "" : f.password;
@@ -151,14 +179,6 @@ public class EndpointService {
         }
     }
 
-    private void validateLocalRoot(String ref) {
-        if (blank(ref) == null) return;
-        String path = settings.getLocalRoots().get(ref);
-        if (path == null) throw new IllegalArgumentException("本地根目录引用未由管理员配置");
-        try { ControlledPaths.localDirectory(path); }
-        catch (IOException e) { throw new IllegalArgumentException("本地根目录不可用"); }
-    }
-
     private static boolean validFingerprint(String value) {
         return value != null && value.matches("SHA256:[A-Za-z0-9+/]{43}");
     }
@@ -171,7 +191,6 @@ public class EndpointService {
         f.port = r.port; f.username = r.username;
         f.fingerprint = r.fingerprint; f.readRoot = r.readRoot; f.writeRoot = r.writeRoot;
         f.readTestFile = r.readTestFile; f.probeDirectory = r.probeDirectory;
-        f.localSourceRef = r.localSourceRef; f.localTargetRef = r.localTargetRef;
         f.timeoutSeconds = r.timeoutSeconds; f.concurrency = r.concurrency;
         f.passive = r.passive; f.isolatedFtpRoot = r.isolatedFtpRoot;
         return f;

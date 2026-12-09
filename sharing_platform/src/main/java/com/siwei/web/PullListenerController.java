@@ -1,7 +1,9 @@
 package com.siwei.web;
 
+import com.siwei.transfer.ConsoleQueryService;
 import com.siwei.transfer.PullListenerService;
 import javax.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.*;
@@ -31,7 +33,8 @@ public class PullListenerController {
     }
 
     @GetMapping({"/new", "/{id}"})
-    String form(@PathVariable(required = false) String id, @RequestParam(required = false) String sourceId, Model model) {
+    String form(@PathVariable(required = false) String id, @RequestParam(required = false) String sourceId,
+                Model model) {
         model.addAttribute("listener", id == null ? null : listeners.form(id));
         var sources = listeners.sourceDetails();
         model.addAttribute("sourceDetails", sources);
@@ -86,9 +89,33 @@ public class PullListenerController {
     }
 
     @GetMapping("/{id}/runs/{runId}/tasks")
-    String runTasks(@PathVariable String id, @PathVariable String runId, Model model) {
+    String runTasks(@PathVariable String id, @PathVariable String runId,
+                    @RequestParam(defaultValue = "false") boolean all, Model model) {
+        if (!all) {
+            var run = listeners.discoveryRun(id, runId);
+            if (run.get("task_id") != null) return "redirect:/tasks/" + run.get("task_id");
+            if (((Number) run.get("discovered_file_count")).intValue() > 0)
+                return "redirect:/config/listeners/" + id + "/runs/" + runId + "/discoveries?page=0";
+        }
         model.addAttribute("listener", listeners.form(id));
         model.addAttribute("tasks", listeners.runTasks(id, runId));
+        return "config/listener-runs";
+    }
+
+    @GetMapping("/{id}/runs/{runId}/discoveries")
+    String discoveries(@PathVariable String id, @PathVariable String runId,
+                       @RequestParam(required = false) Integer page, Model model) {
+        var run = listeners.discoveryRun(id, runId);
+        if (page == null && run.get("task_id") != null) return "redirect:/tasks/" + run.get("task_id");
+        int index = page == null ? 0 : page;
+        if (index < 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_PAGE");
+        int size = ConsoleQueryService.PAGE_SIZE;
+        var files = listeners.discoveredFiles(runId, size + 1, (long) index * size);
+        model.addAttribute("listener", listeners.form(id));
+        model.addAttribute("discoveryRun", run);
+        model.addAttribute("discoveries", files.subList(0, Math.min(size, files.size())));
+        model.addAttribute("page", index);
+        model.addAttribute("hasNext", files.size() > size);
         return "config/listener-runs";
     }
 

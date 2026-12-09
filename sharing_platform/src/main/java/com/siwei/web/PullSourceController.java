@@ -17,12 +17,14 @@ import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 public class PullSourceController {
     private final PullListenerService listeners;
 
-    public PullSourceController(PullListenerService listeners) { this.listeners = listeners; }
+    public PullSourceController(PullListenerService listeners) {
+        this.listeners = listeners;
+    }
 
     @InitBinder("source")
     void bind(WebDataBinder binder) {
-        binder.setAllowedFields("endpointId", "sourcePath", "recipientId", "taskType", "accessBase", "unitType", "validation", "filePattern",
-                "manifestName", "readyName", "scanDepth", "stableObservations", "observationSeconds", "acceptanceSeconds",
+        binder.setAllowedFields("endpointId", "sourcePath", "localRoot", "recipientId", "taskType", "accessBase", "unitType", "validation", "filePattern",
+                "scanDepth", "stableObservations", "observationSeconds", "acceptanceSeconds",
                 "minimumObservationSeconds", "callerIds");
         binder.registerCustomEditor(String.class, new org.springframework.beans.propertyeditors.StringTrimmerEditor(true));
     }
@@ -86,8 +88,8 @@ public class PullSourceController {
             case "STALE_SOURCE": return "来源已被更新，请刷新后再编辑。";
             case "SOURCE_ENDPOINT_FIXED": return "已有来源的连接固定。请选择原连接或新建来源。";
             case "SOURCE_CALLER_NOT_ALLOWED": return "接收方须配置中心预检和完成回调。接收方及调用方均须获得所选连接的授权。";
-            case "SOURCE_MANIFEST_REQUIRED": return "哈希校验需要填写清单文件名。";
             case "SOURCE_SCOPE_IN_USE": return "新来源目录未覆盖某个现有监听。请先调整该监听的扫描目录。";
+            case "EDIT_RULE_LOCAL_DIRECTORY": return "请在对应的拉取规则中修改本地落地目录。";
             case "ROOT_REQUIRES_DIRECTORY_SCAN": return "来源目录填 / 时，请选择 1 到 8 层，或选择包含子目录。";
             case "RECURSIVE_SCAN_REQUIRES_FILES": return "包含子目录适用于单文件。目录包请选择固定层级。";
             case "OVERLAPPING_VERSION_RULES": return "扫描和交付范围与现有规则重叠，但单元或版本依据不同。";

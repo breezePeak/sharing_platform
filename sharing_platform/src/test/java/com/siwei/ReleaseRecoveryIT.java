@@ -66,31 +66,48 @@ class ReleaseRecoveryIT {
                 insert.executeUpdate();
             }
             byte[] expected = Files.readAllBytes(remoteRoot.resolve("sample.bin"));
-            String request = JSON.writeValueAsString(Map.of("taskId", "restart-task", "direction", "PULL", "endpointId", endpoint,
-                    "sourceId", "recovery", "sourcePath", "sample.bin", "targetPath", "delivery"));
-            String task, transfer, oldClaim;
+            String task, transfer, oldClaim, request, builtInSecret;
             try (Running acceptedApp = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "accepted")) {
-                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:local:");
-                assertThat(Files.size(root.resolve(".sharing-platform/endpoint.key"))).isEqualTo(32);
+                String listener = scalar(database, "SELECT listener_id FROM pull_listener_revision WHERE source_id=?", "recovery");
+                request = JSON.writeValueAsString(Map.of("taskId", "restart-task", "direction", "PULL", "endpointId", endpoint,
+                        "listenerId", listener, "sourcePath", "sample.bin"));
+                builtInSecret = scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision);
+                assertThat(builtInSecret).startsWith("v1:local:");
+                assertThat(root.resolve(".sharing-platform")).doesNotExist();
                 HttpResponse<String> accepted = post(acceptedApp, "/api/transfers/tasks", request);
                 assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(202);
                 task = JSON.readTree(accepted.body()).path("taskRecordId").asText();
                 assertThat(scalar(database, "SELECT status FROM transfer_task WHERE id=?", task)).isEqualTo("QUEUED");
-                try (Statement sql = database.createStatement(); ResultSet lock = sql.executeQuery(
-                        "SELECT pg_try_advisory_lock(hashtext(current_schema()), 150080831)")) {
-                    assertThat(lock.next()).isTrue();
-                    assertThat(lock.getBoolean(1)).isFalse();
+                try (PreparedStatement claim = database.prepareStatement(
+                        "UPDATE transfer_task SET status='RUNNING',claim_id='peer-start-test',claimed_at=now() WHERE id=?")) {
+                    claim.setString(1, task);
+                    claim.executeUpdate();
+                }
+                String claimedAt = scalar(database, "SELECT claimed_at FROM transfer_task WHERE id=?", task);
+                try (Running peer = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "accepted-peer")) {
+                    HttpResponse<String> replay = post(peer, "/api/transfers/tasks", request);
+                    assertThat(replay.statusCode()).as(replay.body()).isEqualTo(200);
+                    assertThat(JSON.readTree(replay.body()).path("taskRecordId").asText()).isEqualTo(task);
+                    assertThat(scalar(database, "SELECT claim_id FROM transfer_task WHERE id=?", task)).isEqualTo("peer-start-test");
+                    assertThat(scalar(database, "SELECT claimed_at FROM transfer_task WHERE id=?", task)).isEqualTo(claimedAt);
+                }
+                try (PreparedStatement unclaim = database.prepareStatement(
+                        "UPDATE transfer_task SET status='QUEUED',claim_id=NULL,claimed_at=NULL WHERE id=?")) {
+                    unclaim.setString(1, task);
+                    unclaim.executeUpdate();
                 }
                 acceptedApp.kill();
             }
             disconnectChild(database, appName);
             try (Running first = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "publishing")) {
-                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).startsWith("v1:rotated:");
+                assertThat(scalar(database, "SELECT password_secret FROM endpoint_revision WHERE id=?", revision)).isEqualTo(builtInSecret);
                 StreamingFtpServer.await(() -> {
                     String id = scalar(database, "SELECT id FROM pull_transfer WHERE owner_task_id=?", task);
-                    return id != null && Files.isRegularFile(local.resolve("pending").resolve(id).resolve(".sharing-complete"));
+                    return id != null && Files.isRegularFile(local.resolve("pending").resolve(id).resolve("restart-task.ok"));
                 }, Duration.ofSeconds(30));
                 transfer = scalar(database, "SELECT id FROM pull_transfer WHERE owner_task_id=?", task);
+                assertThat(local.resolve("pending").resolve(transfer).resolve("restart-task.ok")).isEmptyFile();
+                assertThat(local.resolve("pending").resolve(transfer).resolve("_manifest.xml")).isRegularFile();
                 oldClaim = scalar(database, "SELECT claim_id FROM transfer_task WHERE id=?", task);
                 assertThat(oldClaim).isNotBlank();
                 assertThat(scalar(database, "SELECT status FROM pull_transfer WHERE id=?", transfer)).isEqualTo("PUBLISHING");
@@ -98,6 +115,14 @@ class ReleaseRecoveryIT {
             }
             disconnectChild(database, appName);
             try (Statement sql = database.createStatement()) { sql.execute("DROP TRIGGER hold_publication ON pull_transfer"); }
+            // Advance the expired heartbeat instead of waiting five minutes in the test.
+            try (PreparedStatement taskLease = database.prepareStatement("UPDATE transfer_task SET claimed_at=now()-interval '6 minutes' WHERE id=?");
+                 PreparedStatement deliveryLease = database.prepareStatement("UPDATE pull_transfer SET claimed_at=now()-interval '6 minutes' WHERE id=?")) {
+                taskLease.setString(1, task);
+                taskLease.executeUpdate();
+                deliveryLease.setString(1, transfer);
+                deliveryLease.executeUpdate();
+            }
             Files.delete(remoteRoot.resolve("sample.bin"));
             try (Running restarted = start(schema, appName, endpoint, local, receiver.getAddress().getPort(), "after")) {
                 StreamingFtpServer.await(() -> "COMPLETE".equals(scalar(database, "SELECT phase FROM transfer_task WHERE id=?", task))
@@ -137,13 +162,13 @@ class ReleaseRecoveryIT {
         }
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         Path log = root.resolve(run + ".log");
-        boolean useLocalKey = run.equals("accepted");
-        ProcessBuilder builder = new ProcessBuilder(java, "-jar", jar.toString(), "--spring.profiles.active=" + (useLocalKey ? "local" : "test"),
+        boolean localProfile = run.startsWith("accepted");
+        ProcessBuilder builder = new ProcessBuilder(java, "-jar", jar.toString(), "--spring.profiles.active=" + (localProfile ? "local" : "test"),
                 "--spring.config.location=classpath:/", "--user.home=" + root, "--server.port=0",
                 "--spring.datasource.hikari.schema=" + schema, "--spring.flyway.default-schema=" + schema);
         String config = JSON.writeValueAsString(Map.of("spring", Map.of("datasource", Map.of("hikari", Map.of("connection-init-sql",
                 "SET application_name TO '" + name + "'"))), "platform", Map.of(
-                "recovery", Map.of("test-instance-lock", true, "dispatch-enabled", !run.equals("accepted")),
+                "recovery", Map.of("dispatch-enabled", !run.equals("accepted")),
                 "endpoints", Map.of("local-roots", Map.of("delivery", local.toString())),
                 "transfers", Map.of("callers", Map.of("test", Map.of("endpoint-ids", List.of(endpoint),
                         "xml-feedback-url", "http://127.0.0.1:" + receiver + "/doAsk",
@@ -152,18 +177,11 @@ class ReleaseRecoveryIT {
                         "recipient-id", "test", "caller-ids", List.of("test"), "access-base", "https://business.example/data", "stable-observations", 1))))));
         builder.environment().put("SPRING_APPLICATION_JSON", config);
         builder.environment().remove("ENDPOINT_CREDENTIAL_LEGACY_PASSWORD");
-        if (useLocalKey) {
-            builder.environment().remove("ENDPOINT_CREDENTIAL_ACTIVE_KEY");
-            builder.environment().remove("ENDPOINT_CREDENTIAL_KEYS");
+        builder.environment().remove("ENDPOINT_CREDENTIAL_KEYS");
+        if (localProfile) {
             builder.environment().put("DB_URL", URL);
             builder.environment().put("DB_USERNAME", USER);
             builder.environment().put("DB_PASSWORD", PASSWORD);
-        } else {
-            builder.environment().put("ENDPOINT_CREDENTIAL_ACTIVE_KEY", "rotated");
-            String keys = TestCredentialKeys.NEXT;
-            if (run.equals("publishing")) keys += ",local=" + Base64.getEncoder()
-                    .encodeToString(Files.readAllBytes(root.resolve(".sharing-platform/endpoint.key")));
-            builder.environment().put("ENDPOINT_CREDENTIAL_KEYS", keys);
         }
         Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         var running = new Running(child);

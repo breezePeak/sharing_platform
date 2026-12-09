@@ -1,8 +1,8 @@
 package com.siwei.web;
 
 import com.siwei.transfer.ConsoleQueryService;
+import com.siwei.transfer.TaskStatistics;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,7 +45,9 @@ public class PageController {
     }
 
     @GetMapping("/services")
-    public String services(Model model) {
+    public String services(@RequestParam(defaultValue = "0") int taskPage,
+                           @RequestParam(defaultValue = "0") int discoveryPage, Model model) {
+        addActivity(taskPage, discoveryPage, model);
         List<Map<String, Object>> services = console.services();
         if (services == null) services = List.of();
         Map<String, Object> taskSummary = console.taskSummary();
@@ -82,6 +84,21 @@ public class PageController {
         return "services";
     }
 
+    @GetMapping("/services/activity")
+    String activity(@RequestParam(defaultValue = "0") int taskPage,
+                    @RequestParam(defaultValue = "0") int discoveryPage, Model model) {
+        addActivity(taskPage, discoveryPage, model);
+        return "service-activity :: lists";
+    }
+
+    private void addActivity(int taskPage, int discoveryPage, Model model) {
+        if (taskPage < 0 || discoveryPage < 0) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_PAGE");
+        model.addAllAttributes(console.activity(taskPage, discoveryPage));
+        model.addAttribute("taskPage", taskPage);
+        model.addAttribute("discoveryPage", discoveryPage);
+        model.addAttribute("refresh", refresh);
+    }
+
     @GetMapping("/config")
     public String config() {
         return "redirect:/config/endpoints";
@@ -108,16 +125,28 @@ public class PageController {
                         @RequestParam(defaultValue = "") String status,
                         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate since,
                         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate until,
-                        @RequestParam(defaultValue = "0") int page, Model model) {
+                        @RequestParam(defaultValue = "day") String period,
+                        @RequestParam(defaultValue = "0") int page, Model model, javax.servlet.http.HttpServletResponse response) {
+        until = until == null ? LocalDate.now(TaskStatistics.ZONE) : until;
+        try {
+            since = since == null ? until.minusDays(29) : since;
+            TaskStatistics.periods(since, until, period);
+        } catch (java.time.DateTimeException | IllegalArgumentException exception) {
+            response.setStatus(400);
+            model.addAttribute("status", 400);
+            model.addAttribute("safeMessage", exception instanceof IllegalArgumentException ? exception.getMessage() : "日期范围无效，请检查起始与截止日期。");
+            return "error";
+        }
         if (page < 0 || endpoint.length() > 36 || !(direction.isEmpty() || Set.of("PUSH", "PULL").contains(direction))
-                || !(status.isEmpty() || STATES.contains(status)) || (since != null && until != null && until.isBefore(since)))
+                || !(status.isEmpty() || STATES.contains(status)))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_FILTER");
         model.addAttribute("services", console.connections());
         model.addAttribute("states", new java.util.TreeSet<>(STATES));
         model.addAllAttributes(Map.of("direction", direction, "endpoint", endpoint, "status", status,
-                "since", since == null ? "" : since.toString(), "until", until == null ? "" : until.toString()));
-        var rows = console.tasks(direction, endpoint, status, since == null ? null : since.atStartOfDay().toInstant(ZoneOffset.UTC),
-                until == null ? null : until.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC), page);
+                "since", since.toString(), "until", until.toString(), "period", period));
+        model.addAttribute("statistics", console.statistics(direction, endpoint, status, since, until, period));
+        var rows = console.tasks(direction, endpoint, status, since.atStartOfDay(TaskStatistics.ZONE).toInstant(),
+                until.plusDays(1).atStartOfDay(TaskStatistics.ZONE).toInstant(), page);
         page(model, rows, page);
         return "tasks";
     }

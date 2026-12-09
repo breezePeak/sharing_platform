@@ -49,6 +49,7 @@ class ProtocolTest {
         try (ProtocolServers server = new ProtocolServers(root, EndpointRevision.Protocol.SFTP, ProtocolServers.Mode.NORMAL)) {
             EndpointRevision r = revision(server, EndpointRevision.Protocol.SFTP, cipher);
             RemoteFileClientFactory factory = new RemoteFileClientFactory(cipher);
+            assertThat(RemoteFileClientFactory.readSftpHostFingerprint(r.host, r.port)).isEqualTo(server.fingerprint);
             r.fingerprint = null;
             assertThatThrownBy(() -> factory.connect(r)).isInstanceOf(IOException.class).hasMessageContaining("HOST_KEY_REJECTED");
             r.fingerprint = "SHA256:" + "A".repeat(43);
@@ -71,6 +72,50 @@ class ProtocolTest {
             revision.fingerprint = "SHA256:" + "A".repeat(43);
             assertThatThrownBy(() -> factory.connect(revision)).isInstanceOf(javax.net.ssl.SSLHandshakeException.class)
                     .hasMessageContaining("FTPS_CERTIFICATE_PIN_MISMATCH");
+        }
+    }
+    @Test void fileZillaPublicationListingIncludesHiddenEntriesWithoutListOptions() throws Exception {
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
+        var protocol = EndpointRevision.Protocol.FTPS;
+        var factory = new RemoteFileClientFactory(cipher);
+        try (var server = new ProtocolServers(root, protocol, ProtocolServers.Mode.FILEZILLA_LIST);
+             var client = factory.connect(revision(server, protocol, cipher))) {
+            Files.createDirectory(root.resolve(".hidden"));
+            assertThat(client.listForPublication("/")).extracting(entry -> entry.name)
+                    .contains(".hidden", "sample.bin");
+        } finally { factory.close(); }
+    }
+    @Test void explicitFtpsTimeoutReportsWhetherAuthTlsWasAccepted() throws Exception {
+        CredentialCipher cipher = com.siwei.TestCredentialKeys.cipher();
+        try (var listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            var fixture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(4000);
+                    var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), java.nio.charset.StandardCharsets.US_ASCII));
+                    var output = new PrintWriter(socket.getOutputStream(), true);
+                    output.print("220 Test fixture\r\n"); output.flush();
+                    String command = input.readLine();
+                    output.print("234 Test fixture accepts AUTH TLS\r\n"); output.flush();
+                    try { socket.getInputStream().transferTo(OutputStream.nullOutputStream()); }
+                    catch (java.net.SocketException closedByClient) { /* The client closes the stalled handshake. */ }
+                    return command;
+                } catch (IOException error) { throw new UncheckedIOException(error); }
+            });
+            var revision = new EndpointRevision();
+            revision.id = UUID.randomUUID().toString();
+            revision.protocol = EndpointRevision.Protocol.FTPS;
+            revision.host = listener.getInetAddress().getHostAddress();
+            revision.port = listener.getLocalPort();
+            revision.username = "tester"; revision.auth = EndpointRevision.Auth.PASSWORD;
+            revision.secret = cipher.encrypt("test-only", revision.id); revision.timeoutSeconds = 1;
+            revision.fingerprint = "SHA256:" + "A".repeat(43);
+            revision.isolatedFtpRoot = true;
+            var factory = new RemoteFileClientFactory(cipher);
+            try {
+                assertThatThrownBy(() -> factory.connect(revision, created -> {}))
+                        .isInstanceOf(java.net.SocketTimeoutException.class).hasMessage("FTPS_TLS_HANDSHAKE_TIMEOUT");
+                assertThat(fixture.get(5, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo("AUTH TLS");
+            } finally { factory.close(); }
         }
     }
     @ParameterizedTest @EnumSource(EndpointRevision.Protocol.class)

@@ -27,8 +27,6 @@ public class EndpointRevision {
     @Column(name = "write_root", length = 1000) public String writeRoot;
     @Column(name = "read_test_file", length = 500) public String readTestFile;
     @Column(name = "probe_directory", length = 500) public String probeDirectory;
-    @Column(name = "local_source_ref", length = 100) public String localSourceRef;
-    @Column(name = "local_target_ref", length = 100) public String localTargetRef;
     @Column(name = "timeout_seconds", nullable = false) public int timeoutSeconds;
     @Column(nullable = false) public int concurrency;
     @Column(nullable = false) public boolean passive;

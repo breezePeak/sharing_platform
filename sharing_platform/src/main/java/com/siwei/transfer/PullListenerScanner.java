@@ -127,7 +127,13 @@ public class PullListenerScanner {
                 List<String> paths = pulls.discover(remote, path, config);
                 if (paths == null) throw new PullProcessor.NotReady("SOURCE_MISSING");
                 for (String unit : paths) {
-                    ObjectNode observation = pulls.observe(remote, unit, config);
+                    ObjectNode observation;
+                    try {
+                        observation = pulls.observe(remote, unit, config);
+                    } catch (PullProcessor.InvalidSource | PullProcessor.NotReady | PullProcessor.Changed error) {
+                        if (!PullManifest.active(config)) throw error;
+                        observation = JsonNodeFactory.instance.objectNode().put("ready", false).put("reason", error.getMessage());
+                    }
                     entries += observation.path("files").size() + observation.path("directories").size();
                     if (entries > 100000) throw new PullProcessor.InvalidSource("SCAN_TOO_LARGE");
                     observations.put(unit, observation);
@@ -166,19 +172,28 @@ public class PullListenerScanner {
         int versions = 0, waiting = 0, created = 0, reused = 0, discovered = 0;
         String task = null;
         Set<String> reusedTasks = new HashSet<>();
+        var matchedTransfers = JsonNodeFactory.instance.objectNode();
         for (var entry : observations.entrySet()) {
             String path = entry.getKey();
             ObjectNode observation = entry.getValue();
             String reason = pulls.recordObservation(endpoint.id, path, config, observation, run.started);
+            if (PullManifest.active(config) && reason != null) { waiting++; continue; }
             String candidate = PullProcessor.candidateKey(endpoint.id, path, config);
             var files = JsonNodeFactory.instance.arrayNode();
+            var added = JsonNodeFactory.instance.arrayNode();
             Set<String> previous = previousFiles.getOrDefault(candidate, Set.of());
             for (var file : observation.path("files")) {
                 String name = file.path("path").asText();
                 boolean seen = previous.contains(name);
                 if (file.path("notReady").asBoolean() && !seen) continue;
                 files.add(name);
-                if (!baseline && !seen) discovered++;
+                if (!baseline && !seen) added.add(name);
+            }
+            if (!added.isEmpty()) {
+                db.update("INSERT INTO pull_listener_discovery(run_id,candidate_key,relative_path,file_ordinal) "
+                        + "SELECT ?,?,f.path,f.ordinal FROM jsonb_array_elements_text(cast(? AS jsonb)) WITH ORDINALITY f(path,ordinal)",
+                        run.id, candidate, added.toString());
+                discovered += added.size();
             }
             db.update("INSERT INTO pull_listener_candidate(listener_id,revision,candidate_key,last_run_id,observed_files) VALUES (?,?,?,?,?) "
                     + "ON CONFLICT(listener_id,revision,candidate_key) DO UPDATE SET last_run_id=excluded.last_run_id,observed_files=excluded.observed_files",
@@ -195,12 +210,15 @@ public class PullListenerScanner {
             if (!pulls.needsTransfer(existing)) {
                 reused++;
                 reusedTasks.add((String) db.one("SELECT owner_task_id FROM pull_transfer WHERE id=?", existing).get("owner_task_id"));
+                matchedTransfers.put(candidate, existing);
                 continue;
             }
             if (existing == null) versions++;
             if (task == null) task = tasks.acceptScanned(run.listener, run.version, run.trigger, run.scope, config, run.endpoint);
             db.update("INSERT INTO pull_task_unit(task_id,source_path) VALUES (?,?)", task, path);
-            pulls.link(task, path, pulls.create(task, endpoint.id, path, config, observation, version, existing));
+            String transfer = pulls.create(task, endpoint.id, path, config, observation, version, existing);
+            pulls.link(task, path, transfer);
+            matchedTransfers.put(candidate, transfer);
             created++;
         }
         // A complete inventory can reset missing candidates observed by this scope. A partial scan never reaches this transaction.
@@ -210,6 +228,18 @@ public class PullListenerScanner {
                 Timestamp.from(run.started), run.listener, run.version, run.id, Timestamp.from(run.started));
         db.update("UPDATE pull_listener_candidate SET last_run_id=NULL WHERE listener_id=? AND revision=? AND last_run_id<>?",
                 run.listener, run.version, run.id);
+        db.update("UPDATE pull_listener_discovery d SET missing=true FROM pull_listener_run s, pull_listener_candidate m "
+                + "WHERE s.id=d.run_id AND m.listener_id=s.listener_id AND m.revision=s.revision AND m.candidate_key=d.candidate_key "
+                + "AND m.listener_id=? AND m.revision=? AND d.transfer_id IS NULL AND NOT d.missing "
+                + "AND (m.last_run_id IS NULL OR NOT jsonb_exists(cast(m.observed_files AS jsonb), d.relative_path))",
+                run.listener, run.version);
+        if (!matchedTransfers.isEmpty()) {
+            db.update("UPDATE pull_listener_discovery d SET transfer_id=f.transfer_id FROM pull_listener_run s, "
+                    + "jsonb_each_text(cast(? AS jsonb)) v(candidate_key,transfer_id) JOIN pull_file f ON f.transfer_id=v.transfer_id "
+                    + "WHERE s.id=d.run_id AND s.listener_id=? AND s.revision=? AND d.candidate_key=v.candidate_key "
+                    + "AND d.transfer_id IS NULL AND NOT d.missing AND f.relative_path=d.relative_path",
+                    matchedTransfers.toString(), run.listener, run.version);
+        }
         if (task != null) linkRun(run.id, task);
         for (String reusedTask : reusedTasks) linkRun(run.id, reusedTask);
         Timestamp now = Timestamp.from(clock.instant());

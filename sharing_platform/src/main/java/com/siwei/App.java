@@ -1,7 +1,10 @@
 package com.siwei;
 
 import com.siwei.config.EmbeddedLocalConfig;
+import com.siwei.transfer.RuleDirectoryPreflight;
+import java.util.Arrays;
 import org.springframework.boot.SpringApplication;
+import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 @SpringBootApplication
@@ -11,8 +14,11 @@ public class App {
     java.time.Clock clock() { return java.time.Clock.systemUTC(); }
 
     public static void main(String[] args) {
-        var application = new SpringApplication(App.class);
+        boolean preflight = Arrays.asList(args).contains("--directory-preflight");
+        var application = new SpringApplication(preflight ? RuleDirectoryPreflight.class : App.class);
+        if (preflight) application.setWebApplicationType(WebApplicationType.NONE);
         EmbeddedLocalConfig.configure(application);
-        application.run(args);
+        var context = application.run(args);
+        if (preflight) context.close();
     }
 }

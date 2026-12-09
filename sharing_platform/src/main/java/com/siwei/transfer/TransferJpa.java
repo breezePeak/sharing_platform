@@ -73,13 +73,18 @@ public class TransferJpa {
         update("UPDATE pull_transfer SET claimed_at=now() WHERE claim_id=? AND EXISTS (SELECT 1 FROM transfer_task WHERE id=? AND claim_id=? AND status='RUNNING')", claim, id, claim);
         return update("UPDATE transfer_task SET claimed_at=now() WHERE id=? AND claim_id=? AND status='RUNNING'", id, claim);
     }
-    public int finishTask(String id, String claim, TaskProcessor.Result result) {
-        return update("UPDATE transfer_task SET status=?,phase=CASE WHEN ?='COMPLETE' THEN 'NOTIFYING' ELSE ? END,error_type=?,error_detail=?,"
-                + "next_run_at=CASE WHEN ?='RECONCILING' THEN now()+least(300,30*power(2,least(reconcile_attempts,4)))*interval '1 second' ELSE next_run_at END,"
+    public int finishTask(String id, String claim, TaskProcessor.Result result, boolean schedulerXml) {
+        boolean precheckPassed = schedulerXml && "WAITING_FEEDBACK".equals(result.status);
+        String nextStatus = precheckPassed ? "QUEUED" : result.status;
+        String phase = precheckPassed ? "PRECHECK_PASSED" : result.phase;
+        if (!schedulerXml && "COMPLETE".equals(phase)) phase = "NOTIFYING";
+        return update("UPDATE transfer_task SET status=?,phase=?,error_type=?,error_detail=?,"
+                + "next_run_at=CASE WHEN ? THEN now() WHEN ?='RECONCILING' THEN now()+least(300,30*power(2,least(reconcile_attempts,4)))*interval '1 second' ELSE next_run_at END,"
+                + "attempts=CASE WHEN ? THEN 0 ELSE attempts END,"
                 + "reconcile_attempts=CASE WHEN ?='RECONCILING' AND NOT read_only_recheck THEN least(reconcile_attempts+1," + RECONCILE_LIMIT
                 + ") ELSE reconcile_attempts END,claim_id=NULL,claimed_at=NULL,version=version+1,updated_at=now(),read_only_recheck=false,current_file=NULL "
                 + "WHERE id=? AND claim_id=? AND status='RUNNING'",
-                result.status, result.phase, result.phase, result.errorType, result.errorDetail, result.status, result.status, id, claim);
+                nextStatus, phase, result.errorType, result.errorDetail, precheckPassed, result.status, precheckPassed, result.status, id, claim);
     }
     public int insertNotification(String id, String taskId, String stage, String result, String protocol,
                                   String recipient, String payload, String hash) {
@@ -87,18 +92,21 @@ public class TransferJpa {
                 id, taskId, stage, result, protocol, recipient, payload, hash);
     }
     public List<Map<String, Object>> dueNotifications() {
-        return queryForList("SELECT id,task_id,protocol,recipient_url,payload FROM transfer_notification WHERE (status IN ('PENDING','RETRY_WAIT') AND next_attempt_at<=now()) OR (status='SENDING' AND claimed_at<now()-interval '1 minute') ORDER BY next_attempt_at LIMIT 10");
+        return queryForList("SELECT id,task_id,protocol,recipient_url,payload FROM transfer_notification WHERE (status IN ('PENDING','RETRY_WAIT') AND next_attempt_at<=now()) OR (status='SENDING' AND claimed_at<now()-interval '1 minute') ORDER BY next_attempt_at,created_at,id LIMIT 10");
     }
     public int claimNotification(String id, String claim) {
         return update("UPDATE transfer_notification SET status='SENDING',claim_id=?,claimed_at=now(),attempts=attempts+1 WHERE id=? AND ((status IN ('PENDING','RETRY_WAIT') AND next_attempt_at<=now()) OR (status='SENDING' AND claimed_at<now()-interval '1 minute'))", claim, id);
     }
-    public int ackNotification(String id, String claim, String ack) {
+    public int ackNotification(String id, String claim, String ack, boolean schedulerXml) {
         int count = update("UPDATE transfer_notification SET status='ACKED',ack=?,claim_id=NULL,claimed_at=NULL,last_error=NULL WHERE id=? AND claim_id=? AND status='SENDING'", ack, id, claim);
-        if (count == 1) update("UPDATE transfer_task SET phase='COMPLETE',updated_at=now() WHERE phase='NOTIFYING' AND id IN (SELECT task_id FROM transfer_notification WHERE id=? AND stage='COMPLETE' AND status='ACKED')", id);
+        if (count == 1 && !schedulerXml) update("UPDATE transfer_task SET phase='COMPLETE',updated_at=now() WHERE phase='NOTIFYING' AND id IN (SELECT task_id FROM transfer_notification WHERE id=? AND stage='COMPLETE' AND status='ACKED')", id);
         return count;
     }
     public int resumeAfterPrecheck(String taskId, String notificationId) {
-        return update("UPDATE transfer_task SET status='QUEUED',phase='PRECHECK_ACKED',attempts=0,next_run_at=now(),version=version+1,updated_at=now() WHERE id=? AND status='WAITING_FEEDBACK' AND EXISTS (SELECT 1 FROM transfer_notification WHERE id=? AND stage='PRECHECK' AND result_status='WAITING_FEEDBACK')", taskId, notificationId);
+        return update("UPDATE transfer_task t SET status='QUEUED',phase='PRECHECK_ACKED',attempts=0,next_run_at=now(),version=version+1,updated_at=now() "
+                + "WHERE t.id=? AND t.status='WAITING_FEEDBACK' AND EXISTS (SELECT 1 FROM transfer_notification n WHERE n.id=? "
+                + "AND n.task_id=t.id AND n.stage='PRECHECK' AND n.result_status='WAITING_FEEDBACK' AND n.protocol<>?)",
+                taskId, notificationId, LegacyXml.SCHEDULER_PROTOCOL);
     }
     public int retryNotification(String id, String claim, String status, java.sql.Timestamp next, String error) {
         return update("UPDATE transfer_notification SET status=?,next_attempt_at=?,last_error=?,claim_id=NULL,claimed_at=NULL WHERE id=? AND claim_id=? AND status='SENDING'",

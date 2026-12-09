@@ -1,6 +1,5 @@
-# Copy to a protected external location and replace the example endpoint ID and paths.
-# Supply ENDPOINT_CREDENTIAL_ACTIVE_KEY and ENDPOINT_CREDENTIAL_KEYS from the deployment secret store.
-# For legacy migration only, supply ENDPOINT_CREDENTIAL_LEGACY_PASSWORD separately.
+# Copy to a protected external location. Configure callers in PostgreSQL and rules in the platform.
+# For legacy migration only, supply ENDPOINT_CREDENTIAL_KEYS or ENDPOINT_CREDENTIAL_LEGACY_PASSWORD as needed.
 spring:
   datasource:
     url: ${DB_URL}
@@ -12,42 +11,15 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
 platform:
-  endpoints:
-    local-roots:
-      source: ${SHARING_SOURCE_ROOT}
-      delivery: ${SHARING_DELIVERY_ROOT}
+  local-route-admin:
+    port: ${LOCAL_ROUTE_ADMIN_PORT:0}
   recovery:
     dispatch-enabled: ${SHARING_DISPATCH_ENABLED:true}
   transfers:
     push-intake-enabled: ${SHARING_PUSH_INTAKE_ENABLED:true}
-    callers:
-      consumer:
-        endpoint-ids: [replace-after-creating-endpoint]
-        notification-url: ${SHARING_CONSUMER_NOTIFICATION_URL}
-      # scheduler:
-      #   endpoint-ids: [replace-after-creating-endpoint]
-      #   xml-feedback-url: ${SHARING_SCHEDULER_FEEDBACK_URL}
-      #   xml-completion-url: ${SHARING_SCHEDULER_COMPLETION_URL}
-      #   routes:
-      #     P6D-01:
-      #       endpoint-id: replace-after-creating-endpoint
-      #       source-root: source
-      #       target-root: deliver
   pulls:
     intake-enabled: ${SHARING_PULL_INTAKE_ENABLED:true}
     listeners:
       schedule-enabled: ${SHARING_SCHEDULE_ENABLED:true}
       workers: 4
       per-endpoint: 1
-    sources:
-      incoming:
-        endpoint-id: replace-after-creating-endpoint
-        source-path: incoming
-        scan-depth: 1
-        unit-type: FILE
-        file-pattern: "*.bin"
-        validation: BASIC
-        target-ref: delivery
-        recipient-id: consumer
-        caller-ids: [consumer]
-        access-base: ${SHARING_CUSTOMER_ACCESS_BASE}

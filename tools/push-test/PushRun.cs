@@ -26,7 +26,6 @@ namespace PushTest
         private readonly string taskId;
         private readonly string type;
         private readonly string[] productIds;
-        private bool reusedTask;
 
         internal PushRun(string request, IProgress<string> log)
         {
@@ -55,13 +54,103 @@ namespace PushTest
             }
         }
 
-        internal static string CreateNotice(string type, XElement[] products)
+        internal static string CreateNotice(string type, XElement[] products, string routeVersion = null)
         {
-            return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + new XElement("root",
+            var root = new XElement("root",
                 new XElement("taskId", "push-test-" + Guid.NewGuid().ToString("D")),
                 new XElement("type", type), new XElement("fileCount", products.Length),
                 new XElement("createTime", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)),
-                new XElement("productList", products)).ToString(SaveOptions.DisableFormatting);
+                routeVersion == null ? null : new XElement("routeVersion", routeVersion),
+                new XElement("productList", products));
+            return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+                (routeVersion == null ? root.ToString(SaveOptions.DisableFormatting) : Environment.NewLine + root.ToString());
+        }
+
+        internal static string CreateSelectedNotice(string type, string routeVersion, IEnumerable<string> paths)
+        {
+            if (string.IsNullOrWhiteSpace(routeVersion)) throw new ArgumentException("仓库目录缺少路由版本。");
+            var files = paths.OrderBy(path => path, StringComparer.Ordinal).ToArray();
+            if (files.Length == 0 || files.Length > 1000)
+                throw new ArgumentException("请选择 1 至 1000 个文件。");
+            if (files.Distinct(StringComparer.OrdinalIgnoreCase).Count() != files.Length)
+                throw new ArgumentException("所选文件中存在仅大小写不同的路径。");
+            var product = new XElement("product",
+                new XElement("productId", Guid.NewGuid().ToString("D")),
+                new XElement("productName", "仓库文件（" + files.Length + " 个）"),
+                new XElement("productPath", "."),
+                new XElement("fileList", files.Select(path => new XElement("file", path))));
+            var notice = CreateNotice(type, new[] { product }, routeVersion);
+            if (Encoding.UTF8.GetByteCount(notice) > TaskSizeLimit)
+                throw new ArgumentException("任务通知单超过 32 KiB，请减少本次选择的文件。");
+            return notice;
+        }
+
+        internal static void SaveNotice(string path, string notice)
+        {
+            File.WriteAllText(path, notice, new UTF8Encoding(false));
+        }
+
+        internal static async Task<Dictionary<string, object>> BrowseRepository(Uri platform, string callerId,
+            string type, string path, CancellationToken cancelled, bool recursive = false)
+        {
+            var url = new Uri(platform.AbsoluteUri.TrimEnd('/') + "/api/transfers/push-source-tree?recursive=" + (recursive ? "true" : "false") +
+                "&sourceCode=" + Uri.EscapeDataString(type) + "&path=" + Uri.EscapeDataString(path));
+            using (var client = PlatformClient(callerId))
+                return await Query(client, url, cancelled).ConfigureAwait(false);
+        }
+
+        internal static async Task<Dictionary<string, Dictionary<string, object>>> LoadProductTypes(Uri platform, string callerId)
+        {
+            var url = new Uri(platform.AbsoluteUri.TrimEnd('/') + "/api/transfers/push-product-types");
+            using (var client = PlatformClient(callerId))
+            {
+                var result = await Query(client, url, CancellationToken.None).ConfigureAwait(false);
+                var rows = Value(result, "productTypes") as object[];
+                if (rows == null) throw new InvalidOperationException("平台未返回产品类别列表。");
+                return rows.Cast<Dictionary<string, object>>().ToDictionary(row => Read(row, "sourceCode"), StringComparer.Ordinal);
+            }
+        }
+
+        internal static Dictionary<string, object>[] RepositoryEntries(Dictionary<string, object> result,
+            string directory, bool recursive, out string version)
+        {
+            version = Read(result, "routeVersion");
+            var entries = Value(result, "entries") as object[];
+            if (version.Length == 0 || entries == null)
+                throw new InvalidOperationException("平台未返回有效的仓库目录。");
+            var rows = entries.Cast<Dictionary<string, object>>().ToArray();
+            var prefix = directory.Length == 0 ? "" : directory + "/";
+            foreach (var entry in rows)
+            {
+                var path = Read(entry, "path");
+                var kind = Read(entry, "type");
+                if (!path.StartsWith(prefix, StringComparison.Ordinal) || path.Length <= prefix.Length
+                    || (!recursive && path.IndexOf('/', prefix.Length) >= 0) || (kind != "DIRECTORY" && kind != "FILE"))
+                    throw new InvalidOperationException("平台返回了无效的仓库条目。");
+            }
+            return rows;
+        }
+
+        internal static async Task<string> CreateFolderNotice(Uri platform, string callerId, string type,
+            string[] folders, CancellationToken cancelled)
+        {
+            string version = null;
+            var files = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var folder in folders)
+            {
+                if (folders.Any(parent => parent != folder && (parent.Length == 0 || folder.StartsWith(parent + "/", StringComparison.Ordinal))))
+                    continue;
+                var result = await BrowseRepository(platform, callerId, type, folder, cancelled, true).ConfigureAwait(false);
+                string currentVersion;
+                var entries = RepositoryEntries(result, folder, true, out currentVersion);
+                if (version != null && version != currentVersion)
+                    throw new InvalidOperationException("仓库路由已变更，请重新查看任务单 XML。");
+                version = currentVersion;
+                files.UnionWith(entries.Where(entry => Read(entry, "type") == "FILE").Select(entry => Read(entry, "path")));
+            }
+            cancelled.ThrowIfCancellationRequested();
+            if (files.Count == 0) throw new ArgumentException("所选文件夹没有可推送的文件。");
+            return CreateSelectedNotice(type, version, files);
         }
 
         internal async Task Execute(Uri platform, string callerId, Uri feedback, Uri completion, int seconds, CancellationToken cancelled)
@@ -72,30 +161,39 @@ namespace PushTest
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancelled))
             {
                 timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
-                Task receiving = Task.FromResult(0);
+                Task receiving = null;
                 try
                 {
                     if (receiver != null)
                     {
                         receiver.Start(log);
-                        receiving = receiver.Listen(Acknowledge, timeout.Token);
+                        receiving = receiver.Listen(Acknowledge, timeout.Token, CallbackFinished);
                     }
                     log.Report("提交任务 " + taskId);
                     var statusUri = await Submit(client, tasks, timeout.Token).ConfigureAwait(false);
                     log.Report("平台记录号 " + statusUri.Segments.Last());
-                    await Follow(client, statusUri, receiver != null && !reusedTask, timeout.Token).ConfigureAwait(false);
+                    if (receiving == null)
+                    {
+                        log.Report("任务单已受理，由配置的接收方签收回调。");
+                        return;
+                    }
+                    await receiving.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     if (cancelled.IsCancellationRequested) throw;
-                    throw new TimeoutException(timeout.IsCancellationRequested
-                        ? "等待超时。已受理的任务可在平台继续查询。" : "平台接口响应超时。");
+                    throw new TimeoutException("平台任务单接口响应超时。");
                 }
-                finally
+                if (!CallbackFinished())
                 {
-                    if (receiver != null) receiver.Dispose();
+                    cancelled.ThrowIfCancellationRequested();
+                    var name = callbacks.ContainsKey("PRECHECK") ? "doComplete" : "doAsk";
+                    throw new InvalidOperationException((timeout.IsCancellationRequested ? "等待超时" : "回调监听已结束") +
+                        "，未收到 " + name + "。请核对平台配置的中心回调地址和任务详情。");
                 }
-                await receiving.ConfigureAwait(false);
+                string result;
+                if (callbacks.TryGetValue("COMPLETE", out result))
+                    log.Report(result == "0" ? "推送成功，已签收完成回调。" : "推送未成功，完成回调状态 " + result + "。");
             }
         }
 
@@ -119,72 +217,16 @@ namespace PushTest
                     || !statusUri.AbsolutePath.StartsWith(tasks.AbsolutePath + "/", StringComparison.Ordinal)
                     || statusUri.Segments.Length != tasks.Segments.Length + 1)
                     throw new InvalidOperationException("平台已响应，但未提供有效的任务查询地址。请使用支持 XML 联调工具的新版平台。");
-                reusedTask = response.StatusCode == HttpStatusCode.OK;
-                if (reusedTask) log.Report("任务已存在，查询原任务和已有通知。");
+                if (response.StatusCode == HttpStatusCode.OK)
+                    log.Report("任务已存在。已送达的回调通常不会再次发送，可在平台查看原任务。");
                 return statusUri;
             }
         }
 
-        private async Task Follow(HttpClient client, Uri url, bool localCallback, CancellationToken cancelled)
+        private bool CallbackFinished()
         {
-            string previous = null;
-            while (true)
-            {
-                var task = await Query(client, url, cancelled).ConfigureAwait(false);
-                var status = Read(task, "executionStatus");
-                var phase = Read(task, "phase");
-                var notifications = Rows(task, "notifications");
-                var summary = "状态 " + status + " / " + phase;
-                if (status == "WAITING_FEEDBACK") summary += " | 文件预检已通过，等回调签收后开始上传";
-                if (Value(task, "totalBytes") != null)
-                    summary += string.Format(" | 上传 {0}/{1} 字节，已校验 {2} 字节",
-                        Value(task, "uploadedBytes") ?? 0, Value(task, "totalBytes"), Value(task, "verifiedBytes") ?? 0);
-                foreach (var notice in notifications)
-                    summary += " | " + Read(notice, "stage") + " " + Read(notice, "status");
-                if (summary != previous) log.Report(summary);
-                previous = summary;
-
-                var stalled = notifications.FirstOrDefault(notice => Read(notice, "status") == "NEEDS_ATTENTION");
-                if (stalled != null)
-                {
-                    if (status == "WAITING_FEEDBACK" && Read(stalled, "stage") == "PRECHECK")
-                        throw new InvalidOperationException("文件预检已通过。预检通知重试用尽，尚未上传。请核对平台的回调地址和签收设置。");
-                    throw new InvalidOperationException(Read(stalled, "stage") + " 通知重试已耗尽。" + Read(stalled, "last_error"));
-                }
-                var precheck = Ack(notifications, "PRECHECK", localCallback);
-                var complete = Ack(notifications, "COMPLETE", localCallback);
-                if (status == "SUCCEEDED" && phase == "COMPLETE" && precheck && complete)
-                {
-                    if (!callbacks.ContainsKey("COMPLETE")) ReportDelivery(task);
-                    log.Report("推送成功，平台已确认预检及完成通知。");
-                    return;
-                }
-                if (status == "REJECTED" && precheck || status == "FAILED" && phase == "COMPLETE" && complete)
-                    throw new InvalidOperationException(string.Join(" / ", new[] { status, Read(task, "errorType"),
-                        Read(task, "errorDetail") }.Where(value => !string.IsNullOrEmpty(value))));
-                if (phase == "COMPLETE" || (status == "REJECTED" && Ack(notifications, "PRECHECK", false)))
-                    throw new InvalidOperationException(localCallback ? "平台已完成，但本工具未收到匹配的回调。请核对实际通知地址。"
-                        : "平台已结束，查询结果缺少匹配的通知确认。");
-                await Task.Delay(1000, cancelled).ConfigureAwait(false);
-            }
-        }
-
-        private bool Ack(IEnumerable<Dictionary<string, object>> notifications, string stage, bool localCallback)
-        {
-            return (!localCallback || callbacks.ContainsKey(stage)) &&
-                notifications.Any(notice => Read(notice, "stage") == stage && Read(notice, "status") == "ACKED");
-        }
-
-        private void ReportDelivery(Dictionary<string, object> task)
-        {
-            var canonical = Read(task, "canonicalRequest");
-            if (canonical.Length == 0) return;
-            var scope = Json(canonical);
-            var code = Read(scope, "sourceCode");
-            if (code.Length == 0) code = Read(task, "callerId");
-            var root = Read(scope, "targetPath") + "/" + code + "/" + Read(task, "taskRecordId");
-            foreach (var product in Rows(task, "products"))
-                log.Report("交付路径 " + root + "/" + Read(product, "product_id"));
+            string result;
+            return callbacks.ContainsKey("COMPLETE") || (callbacks.TryGetValue("PRECHECK", out result) && result == "1");
         }
 
         private int Acknowledge(string stage, XElement body)
@@ -202,7 +244,9 @@ namespace PushTest
             {
                 var label = isFeedback ? "doAsk" : "doComplete";
                 var reason = isFeedback ? CallbackReceiver.Field(body, "rejectrason") : "";
-                log.Report("收到回调 " + label + " / " + result + (reason.Length == 0 ? "" : " / " + reason));
+                var summary = result;
+                if (isFeedback) summary = result == "0" ? "预检通过，等待完成回调" : "预检被拒";
+                log.Report("收到回调 " + label + " / " + summary + (reason.Length == 0 ? "" : " / " + reason));
                 if (!isFeedback && result == "0")
                     foreach (var product in products.Elements("product"))
                         log.Report("交付路径 " + CallbackReceiver.Field(product, "productPath"));
@@ -230,8 +274,11 @@ namespace PushTest
             try { data = Json(raw); }
             catch (ArgumentException) { }
             catch (InvalidOperationException) { }
+            var code = Read(data, "code");
+            var detail = code == "ROUTE_VERSION_CHANGED" ? "。请重新打开仓库目录并选择。"
+                : code == "SOURCE_TREE_LIMIT" ? "。所选文件夹超出目录扫描上限，请缩小选择范围。" : "";
             return new InvalidOperationException(method + " " + (int)response.StatusCode + " " +
-                (Value(data, "code") ?? response.ReasonPhrase));
+                (code.Length == 0 ? response.ReasonPhrase : code) + detail);
         }
 
         internal static Dictionary<string, object> Json(string raw)

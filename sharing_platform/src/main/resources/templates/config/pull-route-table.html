@@ -21,6 +21,9 @@
           <td><span class="badge badge-dot" th:classappend="${row.enabled ? 'tone-success' : 'tone-neutral'}"
                     th:text="${row.id == null ? '未设置监听' : (row.enabled ? '启用' : '停用')}"></span></td>
           <td class="col-right">
+            <button type="button" class="btn btn-secondary btn-sm" th:if="${row.id != null}"
+                    data-row-test
+                    th:attr="data-test-url=@{/config/routes/pull/test},data-test-param='routeId',data-test-value=${row.id},data-test-title=|拉取配置测试 · ${row.name}|">测试</button>
             <a class="btn btn-secondary btn-sm" th:href="${row.id == null}
                  ? @{/config/routes/pull/new(legacySource=${row.source_id})} : @{/config/routes/pull/{id}/edit(id=${row.id})}">编辑</a>
             <th:block th:if="${row.id != null}">
